@@ -1,0 +1,176 @@
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -771,6 +771,8 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void qcom_swrm_dump(struct qcom_swrm_ctrl *ctrl, const char *tag);
++
+ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_id;
+@@ -803,8 +805,11 @@
+ 				break;
+ 			case SWRM_INTERRUPT_STATUS_NEW_SLAVE_ATTACHED:
+ 			case SWRM_INTERRUPT_STATUS_CHANGE_ENUM_SLAVE_STATUS:
+-				dev_dbg_ratelimited(ctrl->dev, "SWR new slave attached\n");
+ 				ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &slave_status);
++				dev_info(ctrl->dev, "irq enum-change: MCP_SLV_STATUS=%08x prev=%08x intr=%08x\n",
++					 slave_status, ctrl->slave_status, intr_sts);
++				if (!slave_status && ctrl->slave_status)
++					qcom_swrm_dump(ctrl, "DROP");
+ 				if (ctrl->slave_status == slave_status) {
+ 					dev_dbg(ctrl->dev, "Slave status not changed %x\n",
+ 						slave_status);
+@@ -935,6 +940,31 @@
+ 	return false;
+ }
+ 
++static unsigned int init_cols;
++module_param(init_cols, uint, 0444);
++MODULE_PARM_DESC(init_cols, "initial frame columns (0=default 16; CAF uses 2)");
++static bool keepalive;
++module_param(keepalive, bool, 0444);
++MODULE_PARM_DESC(keepalive, "never runtime-suspend the master (bus clock always on, as in CAF)");
++
++static void qcom_swrm_dump(struct qcom_swrm_ctrl *ctrl, const char *tag)
++{
++	u32 st = 0, sl = 0, cp = 0, id1, id2;
++	int i;
++
++	ctrl->reg_read(ctrl, SWRM_MCP_STATUS, &st);
++	ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &sl);
++	ctrl->reg_read(ctrl, SWRM_COMP_PARAMS, &cp);
++	dev_info(ctrl->dev, "[%s] ver=%08x comp_params=%08x mcp_status=%08x slv_status=%08x hclk=%lu\n",
++		 tag, ctrl->version, cp, st, sl, clk_get_rate(ctrl->hclk));
++	for (i = 1; i <= 4; i++) {
++		id1 = id2 = 0;
++		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_1(i), &id1);
++		ctrl->reg_read(ctrl, SWRM_ENUMERATOR_SLAVE_DEV_ID_2(i), &id2);
++		dev_info(ctrl->dev, "[%s] enum[%d] id1=%08x id2=%08x sw_status=%d\n", tag, i, id1, id2, ctrl->status[i]);
++	}
++}
++
+ static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
+ {
+ 	u32 val;
+@@ -1635,7 +1665,7 @@
+ 	ctrl->max_reg = data->max_reg;
+ 	ctrl->reg_layout = data->reg_layout;
+ 	ctrl->rows_index = sdw_find_row_index(data->default_rows);
+-	ctrl->cols_index = sdw_find_col_index(data->default_cols);
++	ctrl->cols_index = sdw_find_col_index(init_cols ? init_cols : data->default_cols);
+ #if IS_REACHABLE(CONFIG_SLIMBUS)
+ 	if (dev->parent->bus == &slimbus_bus) {
+ #else
+@@ -1752,6 +1782,7 @@
+ 	qcom_swrm_init(ctrl);
+ 	wait_for_completion_timeout(&ctrl->enumeration,
+ 				    msecs_to_jiffies(TIMEOUT_MS));
++	qcom_swrm_dump(ctrl, "probe");
+ 	ret = qcom_swrm_register_dais(ctrl);
+ 	if (ret)
+ 		goto err_master_add;
+@@ -1765,6 +1796,8 @@
+ 	pm_runtime_mark_last_busy(dev);
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
++	if (keepalive)
++		pm_runtime_get_noresume(dev);
+ 
+ #ifdef CONFIG_DEBUG_FS
+ 	ctrl->debugfs = debugfs_create_dir("qualcomm-sdw", ctrl->bus.debugfs);
+@@ -1790,6 +1823,51 @@
+ 	clk_disable_unprepare(ctrl->hclk);
+ }
+ 
++static bool resume_full_reinit;
++module_param(resume_full_reinit, bool, 0644);
++MODULE_PARM_DESC(resume_full_reinit,
++		 "Always reset and re-enumerate the bus on runtime resume");
++
++/* Reset the manager and let the slaves re-enumerate from scratch. */
++static void swrm_resume_reinit(struct qcom_swrm_ctrl *ctrl)
++{
++	reinit_completion(&ctrl->enumeration);
++	ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
++	usleep_range(100, 105);
++
++	qcom_swrm_init(ctrl);
++
++	usleep_range(100, 105);
++	if (!swrm_wait_for_frame_gen_enabled(ctrl))
++		dev_err(ctrl->dev, "link failed to connect\n");
++
++	/* wait for hw enumeration to complete */
++	wait_for_completion_timeout(&ctrl->enumeration,
++				    msecs_to_jiffies(TIMEOUT_MS));
++	qcom_swrm_get_device_status(ctrl);
++	sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++}
++
++/*
++ * On SM6150 (no LPASS HW votes, bolero 1.x) the manager can lose its
++ * register context while the macro clock is off, or a slave can appear
++ * on the bus only after the manager was suspended (codec released from
++ * reset after soundwire probe, no wake irq).  A bare CLK_START then never
++ * gets the frame generator going.  Detect both cases and fall back to a
++ * full reset + re-enumeration.
++ */
++static bool swrm_context_lost(struct qcom_swrm_ctrl *ctrl)
++{
++	u32 val = 0;
++
++	if (ctrl->version >= SWRM_VERSION_2_0_0)
++		return false;
++
++	ctrl->reg_read(ctrl, SWRM_COMP_CFG_ADDR, &val);
++
++	return !(val & SWRM_COMP_CFG_ENABLE_MSK);
++}
++
+ static int __maybe_unused swrm_runtime_resume(struct device *dev)
+ {
+ 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+@@ -1802,22 +1880,11 @@
+ 
+ 	clk_prepare_enable(ctrl->hclk);
+ 
+-	if (ctrl->clock_stop_not_supported) {
+-		reinit_completion(&ctrl->enumeration);
+-		ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+-		usleep_range(100, 105);
+-
+-		qcom_swrm_init(ctrl);
+-
+-		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
+-
+-		/* wait for hw enumeration to complete */
+-		wait_for_completion_timeout(&ctrl->enumeration,
+-					    msecs_to_jiffies(TIMEOUT_MS));
+-		qcom_swrm_get_device_status(ctrl);
+-		sdw_handle_slave_status(&ctrl->bus, ctrl->status);
++	if (ctrl->clock_stop_not_supported || resume_full_reinit) {
++		swrm_resume_reinit(ctrl);
++	} else if (swrm_context_lost(ctrl)) {
++		dev_info(ctrl->dev, "context lost in clock stop, re-initialising\n");
++		swrm_resume_reinit(ctrl);
+ 	} else {
+ 		reset_control_reset(ctrl->audio_cgcr);
+ 
+@@ -1847,8 +1914,11 @@
+ 				ctrl->intr_mask);
+ 
+ 		usleep_range(100, 105);
+-		if (!swrm_wait_for_frame_gen_enabled(ctrl))
+-			dev_err(ctrl->dev, "link failed to connect\n");
++		if (!swrm_wait_for_frame_gen_enabled(ctrl)) {
++			dev_warn(ctrl->dev, "no frames after clock start, re-initialising\n");
++			swrm_resume_reinit(ctrl);
++			return 0;
++		}
+ 
+ 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
+ 		if (ret < 0)

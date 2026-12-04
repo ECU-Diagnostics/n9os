@@ -1,0 +1,42 @@
+# ~/.config/n9os/appd.toml — настройки n9-appd. Все ключи необязательны,
+# ниже значения по умолчанию. После правки: systemctl --user restart n9-appd
+
+# Не трогать вообще (ни заморозки, ни выгрузки, ни приоритетов, ни предзапуска). Здесь можно только ДОБАВИТЬ:
+# встроенная защита (телефония, звонки, будильник n9-clock, оболочка, композитор, клавиатура, блокировка, службы сессии)
+# всегда включена. `*` в конце — префикс.
+never_touch = ["org.kde.spacebar", "spacebar", "org.kde.phone.dialer", "plasma-dialer", "n9-dialer", "n9-sms", "n9-callaudiod", "ModemManager"]
+
+[prelaunch]
+enabled = true
+apps = []              # явный список, например ["org.kde.kalk", "org.kde.kweather"]; пусто — самые частые
+count = 4              # сколько частых держать тёплыми
+delay_s = 60           # после старта сессии
+gap_s = 20             # между предзапусками
+keep_warm = true       # снова предзапускать после закрытия
+min_avail_mb = 1200    # не предзапускать при MemAvailable ниже
+min_battery_pct = 20   # и при заряде ниже (если не на зарядке)
+max_warm = 2           # не больше стольких тёплых сразу (4 ГБ ОЗУ)
+max_psi_some_pct = 5.0 # и при PSI memory some avg10 не ниже
+after_kill_pause_s = 300
+
+[freeze]
+enabled = true
+after_s = 10           # фон замораживается через 10 с
+warm_after_ready_s = 3 # тёплое — через 3 с после первого кадра
+warm_fallback_s = 45
+never = ["org.telegram.desktop", "telegram-desktop", "org.kde.neochat", "im.riot.Riot", "element-desktop", "org.kde.kclock"]
+skip_audio = true      # не замораживать играющих звук (MPRIS / PipeWire)
+
+[lmk]
+enabled = true
+min_avail_mb = 250
+psi_some_pct = 25.0
+psi_full_pct = 8.0
+cooldown_s = 5
+kill_timeout_s = 3
+
+[priority]
+enabled = true
+fg_weight = 400
+bg_weight = 50
+fg_uclamp_min_pct = 10

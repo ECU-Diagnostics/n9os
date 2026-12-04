@@ -1,0 +1,24 @@
+From be28591c8e063ebcef20bb6c9fa236130391a6ba Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:33:22 +0600
+Subject: [PATCH 22/49] arm64: configs: meizu-m1923: build OSM L3, socinfo,
+ stats, wdt, rng in
+
+---
+ arch/arm64/configs/meizu-m1923.config | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/arch/arm64/configs/meizu-m1923.config b/arch/arm64/configs/meizu-m1923.config
+index 3efd2c4c6..90c6fc356 100644
+--- a/arch/arm64/configs/meizu-m1923.config
++++ b/arch/arm64/configs/meizu-m1923.config
+@@ -300,3 +300,8 @@ CONFIG_SND_SOC_FS1603=m
+ CONFIG_QCOM_APR=m
+ CONFIG_INPUT_PM8XXX_VIBRATOR=m
+ CONFIG_INPUT_FF_MEMLESS=m
++CONFIG_INTERCONNECT_QCOM_OSM_L3=y
++CONFIG_QCOM_SOCINFO=y
++CONFIG_QCOM_STATS=y
++CONFIG_QCOM_WDT=y
++CONFIG_HW_RANDOM_QCOM=y
+

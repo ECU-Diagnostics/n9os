@@ -1,0 +1,85 @@
+From a7ced8936427b34e47634d7296929c1e614540ab Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sun, 25 Oct 2026 20:58:52 +0600
+Subject: [PATCH 49/49] arm64: dts: qcom: sm6150-meizu-m1923: enable USB dual
+ role
+
+The port was a fixed peripheral, so USB OTG devices did not work.
+Enable the PM6150 Type-C port and its VBUS regulator, and let TCPM drive
+the dwc3 role switch: attached to a PC the phone stays a sink with the
+NCM gadget, behind an OTG adapter it becomes a host and powers VBUS.
+
+---
+ .../boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi | 53 ++++++++++++++++---
+ 1 file changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
+index c55d07313..06de2809a 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
+@@ -14,18 +14,59 @@ &usb_1_hsphy {
+ 	status = "okay";
+ };
+ 
+-/* FIRST BOOT: fixed gadget (peripheral), NCM over USB for debugging. */
++/*
++ * Dual role: pm6150_typec (TCPM) watches CC and flips the dwc3 role switch;
++ * as a source it powers VBUS from pm6150_vbus (the charger's OTG boost).
++ * Attached to a PC we stay a sink + gadget, so NCM debugging still works.
++ */
+ &usb_1 {
+-	dr_mode = "peripheral";
++	dr_mode = "otg";
++	usb-role-switch;
+ 	maximum-speed = "high-speed";
+ 	phys = <&usb_1_hsphy>;
+ 	phy-names = "usb2-phy";
+ 	/* HS-only: no QMP pipe clock, feed the core from UTMI */
+ 	qcom,select-utmi-as-pipe-clk;
+ 	status = "okay";
++
++	port {
++		usb_1_role_switch: endpoint {
++			remote-endpoint = <&pm6150_hs_in>;
++		};
++	};
+ };
+ 
+-/*
+- * LATER (USB OTG host mode): include m1923-usb-otg.dtsi, which switches
+- * to dr_mode = "otg" + usb-role-switch driven by pm6150_typec.
+- */
++&pm6150_vbus {
++	regulator-min-microamp = <500000>;
++	regulator-max-microamp = <1500000>;
++	status = "okay";
++};
++
++&pm6150_typec {
++	vdd-vbus-supply = <&pm6150_vbus>;
++	status = "okay";
++
++	connector {
++		compatible = "usb-c-connector";
++
++		power-role = "dual";
++		data-role = "dual";
++		try-power-role = "sink";
++
++		source-pdos = <PDO_FIXED(5000, 1500,
++					 PDO_FIXED_DUAL_ROLE |
++					 PDO_FIXED_USB_COMM |
++					 PDO_FIXED_DATA_SWAP)>;
++		sink-pdos = <PDO_FIXED(5000, 2000,
++				       PDO_FIXED_DUAL_ROLE |
++				       PDO_FIXED_USB_COMM |
++				       PDO_FIXED_DATA_SWAP)>;
++		op-sink-microwatt = <10000000>;
++
++		port {
++			pm6150_hs_in: endpoint {
++				remote-endpoint = <&usb_1_role_switch>;
++			};
++		};
++	};
++};

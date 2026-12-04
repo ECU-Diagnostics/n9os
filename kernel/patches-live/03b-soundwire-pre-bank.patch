@@ -1,0 +1,17 @@
+--- a/drivers/soundwire/qcom.c
++++ b/drivers/soundwire/qcom.c
+@@ -1118,6 +1118,14 @@
+ 
+ 	ctrl->reg_read(ctrl, reg, &val);
+ 
++	/*
++	 * n9: the core programs the Slave SCP_FrameCtrl from bus->params, so the
++	 * master must switch to the same shape; with init_cols the cached
++	 * cols_index stays at the enumeration frame (50x2) and the Slave loses
++	 * sync on the first stream bank switch.
++	 */
++	ctrl->cols_index = sdw_find_col_index(bus->params.col);
++	ctrl->rows_index = sdw_find_row_index(bus->params.row);
+ 	u32p_replace_bits(&val, ctrl->cols_index, SWRM_MCP_FRAME_CTRL_BANK_COL_CTRL_BMSK);
+ 	u32p_replace_bits(&val, ctrl->rows_index, SWRM_MCP_FRAME_CTRL_BANK_ROW_CTRL_BMSK);
+ 

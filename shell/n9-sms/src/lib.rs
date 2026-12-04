@@ -1,0 +1,20 @@
+//! n9-sms: сообщения через ModemManager, своя sqlite, UI как Google Messages.
+pub mod cli;
+pub mod daemon;
+pub mod dump;
+pub mod input;
+pub mod mm;
+pub mod model;
+pub mod names;
+pub mod notify;
+pub mod pen;
+pub mod phone;
+pub mod block;
+pub mod store;
+pub mod mms;
+pub mod theme;
+pub mod timefmt;
+pub mod ui_list;
+pub mod ui_thread;
+pub mod ussd;
+pub mod ui_ussd;

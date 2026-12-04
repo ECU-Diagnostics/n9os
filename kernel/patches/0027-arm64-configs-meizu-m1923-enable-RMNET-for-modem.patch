@@ -1,0 +1,24 @@
+From 062ad8565e12f974512ceeaa07c1b205510aebad Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:38:53 +0600
+Subject: [PATCH 27/49] arm64: configs: meizu-m1923: enable RMNET for modem
+ data
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ arch/arm64/configs/meizu-m1923.config | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/configs/meizu-m1923.config b/arch/arm64/configs/meizu-m1923.config
+index 90c6fc356..03da2f12a 100644
+--- a/arch/arm64/configs/meizu-m1923.config
++++ b/arch/arm64/configs/meizu-m1923.config
+@@ -102,6 +102,7 @@ CONFIG_QRTR=m
+ CONFIG_QRTR_SMD=m
+ CONFIG_QRTR_TUN=m
+ CONFIG_QCOM_IPA=m
++CONFIG_RMNET=m
+ CONFIG_QCOM_BAM_DMUX=m
+ CONFIG_WWAN=m
+ CONFIG_RPMSG_WWAN_CTRL=m
+

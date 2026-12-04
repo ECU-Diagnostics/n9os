@@ -1,0 +1,50 @@
+[package]
+name = "n9-sms"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "SMS для N9OS: список бесед, переписка, ModemManager"
+
+[lib]
+name = "n9_sms"
+path = "src/lib.rs"
+
+[[bin]]
+name = "n9-sms"
+path = "src/main.rs"
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+n9-gfx = { path = "../n9-gfx" }
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+png = "0.17"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+libc = "0.2"
+futures-lite = "2"
+async-io = "2"
+
+[dev-dependencies]
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+[profile.dev-opt]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 1
+strip = false
+panic = "unwind"
+
+# N9OS: простаивающий поток blocking завершается (см. vendor/blocking/N9OS-PATCH.md)
+[patch.crates-io]
+blocking = { path = "../vendor/blocking" }

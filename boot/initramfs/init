@@ -1,0 +1,253 @@
+#!/bin/busybox sh
+# Meizu Note 9 (m1923) mainline initramfs /init, (GPL-2.0). Base: arch-port/ml-btrfs/init (md5 57233a36...).
+# Lives in the recovery partition p78 image (ABL boots it via BCB "boot-recovery" in misc / Vol-Up / reboot recovery).
+# Everything is read from /proc/cmdline (ABL appends "root=PARTUUID=.. rootwait ro init=/init androidboot.*": harmless).
+#
+#   arch.root=PART:SUB[,PART:SUB...]  main candidates, in order. default userdata:@,userdata:arch-root
+#        SUB "@..."  btrfs subvolume (mount -o subvol=SUB,$RFLAGS); partition of another type is skipped
+#        SUB "*.img" image file on the partition, loop mount;  SUB = PART or empty: whole filesystem (bind)
+#        other SUB   directory on f2fs/ext4/btrfs (bind).   A candidate wins if /newroot$INIT exists.
+#   arch.rescue=PART:SUB[,...]        rescue candidates. default custom:custom (p73 ext4 as a whole = rescue root)
+#   arch.maxfail=N   (3)  after N unconfirmed boots in a row: rescue candidates first. 0 = never
+#   arch.androidfail=N (0) after N unconfirmed boots: zero BCB command[] -> next boot is Android (boot p11). 0 = off.
+#                         Only while Android is still alive (before the btrfs migration).
+#   arch.bootcount=1|0    (1) unconfirmed-boot counter in misc @0x40000 (lib/n9/n9bc.sh); reset by n9-bootcount ok
+#   arch.charger=auto|mark|off (auto) androidboot.bootreason=usb-charge|dc-charge -> systemd --unit=n9-charger.target
+#                         mark = additionally require the poweroff mark (n9-poweroff-mark.service). Needs the unit in rootfs.
+#   arch.mode=auto|normal|rescue|charger (auto)  force a mode (testing)
+#   arch.bcb=keep|arm     (keep) arm = write "boot-recovery" into BCB command[] if it is EMPTY (never overwrites)
+#   arch.debug=hold|shell hold: telnet/console shell BEFORE any root is mounted, /dev/blk-<PARTNAME> links ready;
+#                         `n9-continue` (touch /run/n9/continue) resumes the normal boot. shell: same, never continues.
+#   arch.pstore=1|0 (1)   copy /sys/fs/pstore to /run/n9/pstore and persist to the root (see pstore_save)
+#   arch.init=/usr/lib/systemd/systemd  arch.usbnet=0|1  arch.fstype=f2fs|ext4|btrfs  arch.failwait=SEC  arch.logo=0|1
+#   arch.rootflags=... (noatime,compress=zstd:1,ssd,space_cache=v2,nodiscard)  arch.discard=async
+# Writes: ONLY misc (counter sector 0x40000; BCB command[] only with arch.bcb=arm / arch.androidfail) and the chosen
+# root filesystem (pstore copy). No other partition is ever opened for writing.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+B=/bin/busybox
+NR=/newroot
+$B mount -t proc proc /proc; $B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev 2>/dev/null || { $B mount -t tmpfs dev /dev; $B mknod -m 600 /dev/console c 5 1; $B mknod -m 666 /dev/null c 1 3; }
+[ -e /dev/kmsg ] && exec >/dev/kmsg 2>&1 </dev/null
+$B mkdir -p /dev/pts $NR /ud /config /run /tmp; $B mount -t devpts devpts /dev/pts 2>/dev/null
+$B mount -t tmpfs -o mode=0755 run /run
+$B mkdir -p /run/n9
+log() { echo "archinit: $*"; echo "archinit: $*" >/dev/console 2>/dev/null; echo "$($B cut -d' ' -f1 /proc/uptime) $*" >>/run/n9/init.log; }
+log "start uname=$($B uname -r)"
+
+ROOT="userdata:@,userdata:arch-root"; RESCUE="custom:custom"; MAXFAIL=3; ANDROIDFAIL=0; BOOTCOUNT=1; CHARGER=auto
+MODE=auto; BCB=keep; PSTORE=1; BOOTREASON=""
+RFLAGS="noatime,compress=zstd:1,ssd,space_cache=v2,nodiscard"; DISC=""; INIT="/usr/lib/systemd/systemd"; DEBUG=""
+USBNET=1; FAILWAIT=180; FSTYPE=""; LOGO=1
+for w in $($B cat /proc/cmdline); do
+  case "$w" in
+    arch.root=*) ROOT=${w#*=};; arch.rescue=*) RESCUE=${w#*=};; arch.maxfail=*) MAXFAIL=${w#*=};;
+    arch.androidfail=*) ANDROIDFAIL=${w#*=};; arch.bootcount=*) BOOTCOUNT=${w#*=};; arch.charger=*) CHARGER=${w#*=};;
+    arch.mode=*) MODE=${w#*=};; arch.bcb=*) BCB=${w#*=};; arch.pstore=*) PSTORE=${w#*=};;
+    arch.init=*) INIT=${w#*=};; arch.debug=*) DEBUG=${w#*=};; arch.usbnet=*) USBNET=${w#*=};;
+    arch.failwait=*) FAILWAIT=${w#*=};; arch.fstype=*) FSTYPE=${w#*=};; arch.logo=*) LOGO=${w#*=};;
+    arch.rootflags=*) RFLAGS=${w#*=};; arch.discard=*) DISC=${w#*=};;
+    androidboot.bootreason=*) BOOTREASON=${w#*=};;
+  esac
+done
+num() { case "$1" in ''|*[!0-9]*) echo "$2";; *) echo "$1";; esac; }
+MAXFAIL=$(num "$MAXFAIL" 3); ANDROIDFAIL=$(num "$ANDROIDFAIL" 0); FAILWAIT=$(num "$FAILWAIT" 180)
+log "root=$ROOT rescue=$RESCUE init=$INIT debug=$DEBUG bootreason=${BOOTREASON:-none} mode=$MODE"
+[ "$DISC" = async ] && RFLAGS=$(echo "$RFLAGS" | $B sed 's/nodiscard/discard=async/')
+
+logo() { [ "$LOGO" = 1 ] && [ -c /dev/fb0 ] && [ -f /logo.raw ] || return 0; $B cat /logo.raw >/dev/fb0 2>/dev/null && log "logo drawn"; }
+
+usbnet() {
+  [ "$USBNET" = 1 ] || return 0
+  $B mount -t configfs none /config 2>/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do UDC=$($B ls /sys/class/udc 2>/dev/null | $B head -n1); [ -n "$UDC" ] && break; $B sleep 1; done
+  [ -n "$UDC" ] || { log "usbnet: no UDC (dwc3 gadget/role switch not up)"; return 1; }
+  G=/config/usb_gadget/arch; [ -d $G ] && return 0
+  $B mkdir $G || { log "usbnet: no configfs gadget"; return 1; }
+  echo 0x18d1 >$G/idVendor; echo 0x4ee4 >$G/idProduct
+  $B mkdir -p $G/strings/0x409 $G/configs/c.1/strings/0x409 $G/functions/ncm.usb0
+  echo "Note9-Arch" >$G/strings/0x409/product; echo ncm >$G/configs/c.1/strings/0x409/configuration
+  echo 02:11:22:33:44:55 >$G/functions/ncm.usb0/host_addr; echo 02:11:22:33:44:66 >$G/functions/ncm.usb0/dev_addr
+  $B ln -s $G/functions/ncm.usb0 $G/configs/c.1/ncm.usb0
+  echo "$UDC" >$G/UDC && log "usbnet: gadget on $UDC" || log "usbnet: bind failed"
+  for i in 1 2 3 4 5; do [ -d /sys/class/net/usb0 ] && break; $B sleep 1; done
+  $B ifconfig usb0 10.7.7.2 netmask 255.255.255.0 up && log "usbnet: usb0 10.7.7.2/24 (host 10.7.7.1)"
+}
+telnet_up() { [ -e /run/n9/telnetd ] && return 0; usbnet; $B telnetd -b 10.7.7.2 -l /bin/sh 2>/dev/null && { : >/run/n9/telnetd; log "telnetd 10.7.7.2:23 (no auth, USB-local)"; }; }
+reboot_now() { log "reboot: $*"; $B sync; echo b >/proc/sysrq-trigger 2>/dev/null; $B sleep 5; $B reboot -f; $B sleep 5; exec $B sh; }
+
+# --- partitions: /dev/blk-<PARTNAME> for ALL GPT partitions (fix A13/F4: the shell used to have none) ---
+isblk() { [ -b "$1" ]; }   # TESTSEAM (test/run-tests.sh replaces this line)
+blklinks() {
+  for u in /sys/class/block/*/uevent; do
+    p=$($B sed -n 's/^PARTNAME=//p' "$u"); [ -n "$p" ] || continue
+    n=$($B sed -n 's/^DEVNAME=//p' "$u"); isblk "/dev/$n" && $B ln -sfn "/dev/$n" "/dev/blk-$p"
+  done
+}
+PWAITED=0
+# waitpart NAME : first lookup waits up to 60 s (eMMC probe), later ones 3 s (all partitions appear together)
+waitpart() {
+  t=3; [ $PWAITED = 0 ] && t=60
+  for i in $($B seq 1 $t); do blklinks; [ -L "/dev/blk-$1" ] && { PWAITED=1; return 0; }; $B sleep 1; done
+  PWAITED=1; return 1
+}
+mounted_dev() { r=$($B readlink -f "$1"); $B grep -q "^$r " /proc/mounts; }
+
+# --- debug shell: BEFORE any mount (fix A13/F4: hold used to mount p80 rw first) ---
+shell_console() { while :; do $B setsid $B cttyhack /bin/sh </dev/console >/dev/console 2>&1; $B sleep 2; done; }
+debug_shell() {   # $1 = hold|shell
+  waitpart userdata || log "debug: userdata not found yet (blklinks keeps trying: run n9-links)"
+  blklinks; telnet_up
+  log "debug=$1: NOTHING is mounted. /dev/blk-* ready, lib: . /lib/n9/n9bc.sh; n9bc_read; echo \$N9BC_STATE \$N9BC_FAIL"
+  if [ "$1" = hold ]; then
+    log "debug=hold: run 'n9-continue' (telnet) to resume the boot"
+    $B setsid $B cttyhack /bin/sh </dev/console >/dev/console 2>&1 &
+    while [ ! -e /run/n9/continue ]; do $B sleep 1; done
+    log "debug=hold: continue"; blklinks; return 0
+  fi
+  shell_console
+}
+
+fail() {
+  log "FAIL: $*"; [ -d /run/n9/pstore ] && log "pstore in RAM: $($B ls /run/n9/pstore | $B tr '\n' ' ')"
+  telnet_up; log "waiting ${FAILWAIT}s for debug (telnet 10.7.7.2); then reboot (counter already +1)"
+  $B sleep "$FAILWAIT"; reboot_now "fail"
+}
+
+# --- pstore: copy to RAM now, persist after the root is mounted ---
+pstore_grab() {
+  [ "$PSTORE" = 1 ] || return 0
+  $B mkdir -p /sys/fs/pstore; $B mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+  [ -n "$($B ls -A /sys/fs/pstore 2>/dev/null)" ] || { $B umount /sys/fs/pstore 2>/dev/null; return 0; }
+  $B mkdir -p /run/n9/pstore; $B cp -a /sys/fs/pstore/. /run/n9/pstore/ 2>/dev/null   # originals stay for systemd-pstore
+  $B umount /sys/fs/pstore 2>/dev/null
+  PSID=$(cd /run/n9/pstore && $B md5sum * 2>/dev/null | $B md5sum | $B cut -c1-12)
+  log "pstore: $($B ls /run/n9/pstore | $B wc -l) file(s), id $PSID"
+}
+# pstore_save : <dir>/pstore-early/<boots>-<id>/ ; dir = btrfs subvol @n9 if it exists (mounted at /n9 or /var/lib/n9
+# by the rootfs fstab), else $NR/var/lib/n9. Same id already saved -> skip. Keeps the newest 20.
+pstore_save() {
+  [ -n "$PSID" ] || return 0
+  D=""; V=""
+  if [ "$RTYPE" = btrfs ]; then
+    $B mkdir -p /run/n9/vol
+    $B mount -t btrfs -o "subvol=@n9,$RFLAGS" "$RDEV" /run/n9/vol 2>/dev/null && { V=/run/n9/vol; D=$V/pstore-early; }
+  fi
+  [ -n "$D" ] || D=$NR/var/lib/n9/pstore-early
+  if $B ls -d "$D"/*-"$PSID" >/dev/null 2>&1; then log "pstore: $PSID already saved"
+  elif [ "$($B du -sk /run/n9/pstore | $B cut -f1)" -gt 8192 ]; then log "pstore: >8 MiB, kept in RAM only"
+  else
+    $B mkdir -p "$D/$BOOTS-$PSID" && $B cp -a /run/n9/pstore/. "$D/$BOOTS-$PSID/" && $B sync && log "pstore: saved to ${D#$NR}/$BOOTS-$PSID"
+    ( cd "$D" && $B ls -1dt */ 2>/dev/null | $B tail -n +21 | while read -r o; do $B rm -rf "./$o"; done )
+  fi
+  [ -n "$V" ] && $B umount "$V"
+}
+
+# --- root candidates ---
+mount_ud() {
+  case "$2" in
+    btrfs) $B mount -t btrfs -o noatime,subvolid=5 "$1" /ud 2>&1;;
+    ?*)    $B mount -t "$2" -o noatime "$1" /ud 2>&1;;
+    *)     $B mount -o noatime "$1" /ud 2>&1;;
+  esac
+}
+# try_root PART SUB : 0 if $NR is mounted and has $INIT; sets RDEV RTYPE
+try_root() {
+  PN=$1; SUB=$2; DEV=/dev/blk-$PN
+  waitpart "$PN" || { log "cand $PN:$SUB: partition not found"; return 1; }
+  T=$FSTYPE; [ -z "$T" ] && T=$($B blkid -o value -s TYPE "$DEV" 2>/dev/null)
+  log "cand $PN:$SUB dev=$($B readlink $DEV) type=${T:-unknown}"
+  case "$SUB" in
+    @*) [ -n "$T" ] && [ "$T" != btrfs ] && { log "  skip: $PN is $T, not btrfs"; return 1; }
+        $B mount -t btrfs -o "subvol=$SUB,$RFLAGS" "$DEV" $NR 2>&1 || { log "  btrfs mount failed (flags: $RFLAGS)"; return 1; }
+        T=btrfs;;
+    *)  mount_ud "$DEV" "$T" || { log "  mount failed"; return 1; }
+        case "$SUB" in
+          "$PN"|"") $B mount --bind /ud $NR || { $B umount /ud; return 1; };;
+          *.img) $B mount -o loop,noatime "/ud/$SUB" $NR 2>&1 || { $B umount /ud; return 1; };;
+          *) [ -d "/ud/$SUB" ] || { log "  no dir /ud/$SUB"; $B umount /ud; return 1; }
+             $B mount --bind "/ud/$SUB" $NR || { $B umount /ud; return 1; };;
+        esac
+        $B umount /ud 2>/dev/null || $B umount -l /ud 2>/dev/null;;
+  esac
+  if [ -x "$NR$INIT" ] || [ -L "$NR$INIT" ]; then RDEV=$DEV; RTYPE=$T; return 0; fi
+  log "  no $INIT in $PN:$SUB"
+  $B umount $NR 2>/dev/null || $B umount -l $NR 2>/dev/null
+  mounted_dev "$DEV" && { log "  WARNING: $PN still mounted after umount"; echo "$PN" >>/run/n9/still-mounted; }
+  return 1
+}
+# try_list "a:b,c:d" : first candidate that works -> OKROOT
+try_list() {
+  for cand in $(echo "$1" | $B sed 's/,/ /g'); do
+    try_root "${cand%%:*}" "${cand#*:}" && { OKROOT=$cand; return 0; }
+  done; return 1
+}
+
+# ================= main =================
+logo
+case "$DEBUG" in shell) debug_shell shell;; esac
+
+# boot counter (misc @0x40000, outside the BCB). Counted BEFORE mounting: a panic while mounting still counts.
+. /lib/n9/n9bc.sh
+FAILS=0; BOOTS=0; PWROFF=0; BCST=off
+if [ "$BOOTCOUNT" = 1 ] && [ "$DEBUG" != hold ]; then
+  waitpart misc || true
+  if n9bc_open; then
+    n9bc_read; BCST=$N9BC_STATE; FAILS=$N9BC_FAIL; BOOTS=$N9BC_BOOTS; PWROFF=$N9BC_PWROFF
+    log "bootcount: state=$BCST fail=$FAILS boots=$BOOTS pwroff=$PWROFF bcb='$(n9bc_bcb_cmd)'"
+    if [ "$BCST" = foreign ]; then log "bootcount: misc@0x40000 holds foreign data -> counter OFF (no write)"
+    else
+      BOOTS=$((BOOTS + 1))
+      n9bc_write $((FAILS + 1)) $BOOTS 0 && log "bootcount: now fail=$N9BC_FAIL" || { log "bootcount: write FAILED"; BCST=wfail; }
+    fi
+    if [ "$BCB" = arm ]; then n9bc_bcb_arm && log "bcb: armed boot-recovery"; fi
+  else log "bootcount: misc not found or too small -> counter OFF"
+  fi
+fi
+# Android escape hatch (only if enabled; default 0 = off)
+if [ "$ANDROIDFAIL" -gt 0 ] && [ "$FAILS" -ge "$ANDROIDFAIL" ] && [ -n "$N9BC_DEV" ] && [ "$BCST" != foreign ]; then
+  log "bootcount: $FAILS >= androidfail $ANDROIDFAIL -> clear BCB command, reset counter, reboot to Android"
+  n9bc_write 0 $BOOTS 0; n9bc_bcb_clear && reboot_now "androidfail"
+fi
+
+# mode
+if [ "$MODE" = auto ]; then
+  MODE=normal
+  case "$BOOTREASON" in usb-charge|dc-charge)
+    case "$CHARGER" in auto) MODE=charger;; mark) [ "$PWROFF" = 1 ] && MODE=charger;; esac;;
+  esac
+  [ "$MAXFAIL" -gt 0 ] && [ "$FAILS" -ge "$MAXFAIL" ] && { MODE=rescue; log "bootcount: $FAILS unconfirmed boots >= $MAXFAIL -> rescue"; }
+fi
+log "mode=$MODE"
+pstore_grab
+[ "$DEBUG" = hold ] && debug_shell hold
+
+OKROOT=""; RDEV=""; RTYPE=""
+if [ "$MODE" = rescue ]; then
+  try_list "$RESCUE" || { log "rescue candidates failed -> trying main candidates"; try_list "$ROOT"; }
+else
+  try_list "$ROOT" || {
+    [ -s /run/n9/still-mounted ] && log "WARNING: $($B cat /run/n9/still-mounted) still mounted while trying rescue"
+    log "main candidates failed -> rescue candidates"; MODE=rescue; try_list "$RESCUE"; }
+fi
+[ -n "$OKROOT" ] || fail "no usable root among: $ROOT / rescue $RESCUE"
+case ",$RESCUE," in *",$OKROOT,"*) MODE=rescue;; *) [ "$MODE" = rescue ] && { log "rescue root unusable -> main root, mode normal"; MODE=normal; };; esac
+log "rootfs ok: $OKROOT type=$RTYPE mode=$MODE"
+pstore_save
+
+ARGS=""
+if [ "$MODE" = charger ]; then
+  if [ -e "$NR/etc/systemd/system/n9-charger.target" ] || [ -e "$NR/usr/lib/systemd/system/n9-charger.target" ]; then
+    ARGS="--unit=n9-charger.target"
+  else log "charger: n9-charger.target not in rootfs -> normal boot"; MODE=normal; fi
+fi
+{ echo "N9_ROOT=$OKROOT"; echo "N9_RTYPE=$RTYPE"; echo "N9_MODE=$MODE"; echo "N9_BOOTREASON=$BOOTREASON"
+  echo "N9_FAILS_BEFORE=$FAILS"; echo "N9_BOOTS=$BOOTS"; echo "N9_PWROFF=$PWROFF"; echo "N9_BCSTATE=$BCST"
+  echo "N9_PSTORE=$PSID"; } >/run/n9/boot.env
+
+usbnet     # NCM stays up across switch_root (kernel-side); systemd-networkd on usb0 takes over from the rootfs
+for m in dev proc sys run; do $B mkdir -p $NR/$m; $B mount --move /$m $NR/$m || log "move /$m failed"; done
+echo "archinit: switch_root -> $INIT $ARGS (mode $MODE)" >$NR/dev/kmsg 2>/dev/null
+exec $B switch_root $NR "$INIT" $ARGS
+echo "archinit: switch_root FAILED" >$NR/dev/kmsg
+exec $B sh

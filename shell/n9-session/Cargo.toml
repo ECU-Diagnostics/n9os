@@ -1,0 +1,19 @@
+[package]
+name = "n9-session"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "N9OS: запуск сессии (композитор + user-службы), crash-loop откат на Plasma"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

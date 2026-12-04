@@ -1,0 +1,30 @@
+[Unit]
+Description=n9: менеджер приложений — предзапуск, заморозка фона, выгрузка при нехватке памяти (org.n9os.AppManager)
+PartOf=n9-session.target
+After=n9-session.target
+# Не стартовать вне сессии N9.
+ConditionEnvironment=XDG_CURRENT_DESKTOP=N9
+ConditionPathExists=/usr/bin/n9-appd
+# Лимит запусков выключен намеренно: пропавшая служба сессии = чёрный экран. Горячий цикл гасит бэкофф.
+StartLimitIntervalSec=0
+
+[Service]
+Type=dbus
+BusName=org.n9os.AppManager
+TimeoutStartSec=15
+ExecStart=/usr/bin/n9-appd
+# Что бы ни случилось с демоном (в т.ч. abort), ничего не остаётся замороженным.
+ExecStopPost=/bin/sh -c 'for f in /sys/fs/cgroup/user.slice/user-%U.slice/user@%U.service/app.slice/*/cgroup.freeze; do [ -w "$f" ] && echo 0 > "$f"; done; exit 0'
+Restart=on-failure
+RestartSec=2
+# Бэкофф 1,2,4,8,10 с: пока композитор лежит, клиенты не молотят перезапусками.
+RestartSteps=4
+RestartMaxDelaySec=10
+# Зависшая служба не должна тормозить остановку сессии и перезапуск композитора.
+TimeoutStopSec=5
+# Демон сам не должен быть жертвой своей же выгрузки или OOM.
+OOMScoreAdjust=-500
+Nice=-2
+
+[Install]
+WantedBy=n9-session.target

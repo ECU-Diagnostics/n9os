@@ -1,0 +1,69 @@
+--- a/net/qrtr/ns.c
++++ b/net/qrtr/ns.c
+@@ -5,6 +5,7 @@
+  * Copyright (c) 2020, Linaro Ltd.
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/qrtr.h>
+ #include <linux/workqueue.h>
+@@ -218,24 +219,42 @@
+ 	struct qrtr_server *srv;
+ 	struct qrtr_node *node;
+ 	unsigned long index;
+-	int ret;
++	int ret, tries, err = 0;
+ 
+ 	node = node_get(qrtr_ns.local_node);
+ 	if (!node)
+ 		return 0;
+ 
+-	/* Announce the list of servers registered in this node */
++	/*
++	 * Announce the list of servers registered in this node.
++	 *
++	 * A remote that has just sent HELLO may not have queued GLINK rx
++	 * intents yet; the intent request is then denied and the send fails
++	 * with -EAGAIN.  Aborting here leaves the remote without the rest of
++	 * our services (rmtfs, servreg locator, IPA, tftp...) and MPSS on
++	 * SM6150 fatals ~40 s later.  Retry briefly and never abort the loop.
++	 */
+ 	xa_for_each(&node->servers, index, srv) {
+-		ret = service_announce_new(sq, srv);
++		for (tries = 0; tries < 40; tries++) {
++			ret = service_announce_new(sq, srv);
++			if (ret != -EAGAIN && ret != -EBUSY && ret != -ENOBUFS)
++				break;
++			msleep(25);
++		}
+ 		if (ret < 0) {
+ 			if (ret == -ENODEV)
+ 				continue;
+ 
+-			pr_err("failed to announce new service\n");
+-			return ret;
++			pr_err("failed to announce service 0x%x:0x%x to %u: %d\n",
++			       srv->service, srv->instance, sq->sq_node, ret);
++			err = ret;
++			continue;
+ 		}
++		if (tries)
++			pr_info("qrtr-ns: service 0x%x announced to %u after %d retries\n",
++				srv->service, sq->sq_node, tries);
+ 	}
+-	return 0;
++	return err;
+ }
+ 
+ static struct qrtr_server *server_add(unsigned int service,
+@@ -489,7 +508,8 @@
+ 	if (srv->node == qrtr_ns.local_node) {
+ 		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
+ 		if (ret < 0) {
+-			pr_err("failed to announce new service\n");
++			pr_err("failed to announce new service 0x%x: %d\n",
++			       service, ret);
+ 			return ret;
+ 		}
+ 	}

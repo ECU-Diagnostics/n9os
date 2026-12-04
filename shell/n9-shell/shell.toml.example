@@ -1,0 +1,7 @@
+# ~/.config/n9/shell.toml — значения по умолчанию (можно удалить файл целиком)
+# Правила скрытия: cat:Категория | id:шаблон | name:шаблон | шаблон (id или имя); * — любая подстрока
+hidden = ["cat:Development", "cat:IDE", "cat:Debugger", "cat:Building", "cat:GUIDesigner", "cat:Profiling",
+  "assistant", "designer", "linguist", "qdbusviewer", "qv4l2", "qvidcap", "cmake*", "org.qt-project.*",
+  "name:*qt*example*", "name:*qt*demo*", "name:*d-bus viewer*", "name:*v4l2*", "name:*cmake*"]
+# Док: слот = desktop-id, варианты через |
+dock = ["n9-dialer|org.kde.plasma.dialer", "n9-sms|org.kde.spacebar", "firefox", "n9-settings|org.kde.mobile.plasmasettings|org.kde.plasma.settings"]

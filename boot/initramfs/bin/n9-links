@@ -1,0 +1,8 @@
+#!/bin/busybox sh
+# (re)create /dev/blk-<PARTNAME> for all GPT partitions (same logic as init blklinks)
+B=/bin/busybox
+for u in /sys/class/block/*/uevent; do
+  p=$($B sed -n 's/^PARTNAME=//p' "$u"); [ -n "$p" ] || continue
+  n=$($B sed -n 's/^DEVNAME=//p' "$u"); [ -b "/dev/$n" ] && $B ln -sfn "/dev/$n" "/dev/blk-$p"
+done
+$B ls /dev | $B grep -c '^blk-' | $B sed 's/^/blk links: /'

@@ -1,0 +1,16 @@
+[package]
+name = "n9-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Тест-стенд n9-gpu: сцены, CPU/GPU-рендер, пиксельный diff, время кадра и RSS"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+n9-gfx = { path = "../../n9-gfx" }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+debug = false

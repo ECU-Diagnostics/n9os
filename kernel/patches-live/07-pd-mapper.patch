@@ -1,0 +1,13 @@
+--- a/drivers/soc/qcom/qcom_pd_mapper.c	2026-10-24 02:06:23.803825540 +0600
++++ b/drivers/soc/qcom/qcom_pd_mapper.c	2026-10-24 13:31:30.167668765 +0600
+@@ -652,6 +652,10 @@
+ 	{ .compatible = "qcom,sdm845", .data = sdm845_domains, },
+ 	{ .compatible = "qcom,sm4250", .data = sm6115_domains, },
+ 	{ .compatible = "qcom,sm6115", .data = sm6115_domains, },
++	/* n9: ABL rewrites root compatible to qcom,sm6150-qrd/qcom,sm6150/qcom,qrd.
++	 * qcs615_domains = adsp audio/root/sensor + cdsp root + mpss root_pd + mpss wlan_pd
++	 * (instance 180, same mpss entries as sdm845/msm8998), i.e. union of opus-audio and opus-periph. */
++	{ .compatible = "qcom,sm6150", .data = qcs615_domains, },
+ 	{ .compatible = "qcom,sm6350", .data = sm6350_domains, },
+ 	{ .compatible = "qcom,sm7150", .data = sm7150_domains, },
+ 	{ .compatible = "qcom,sm7225", .data = sm6350_domains, },

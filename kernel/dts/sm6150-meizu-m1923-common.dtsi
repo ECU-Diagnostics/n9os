@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Meizu Note 9 (m1923), SM6150 - common/minimal part.
+ *
+ * Bootable minimum: memory map, RPMh regulators, debug UART, eMMC, microSD,
+ * USB (HS peripheral), simple-framebuffer on the bootloader splash, keys.
+ *
+ * Values are taken from the stock Meizu/CAF device tree (boot.img appended
+ * DTB #11 "SM6150" + dtbo.img entry #12 "QRD", androidboot.dtbo_idx=12),
+ * see arch-port/ml-dts/stock/merged.dts.
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
+#include <dt-bindings/regulator/qcom,rpmh-regulator.h>
+
+#include "talos.dtsi"
+#include "pm6150.dtsi"
+#include "pm6150l.dtsi"
+
+/*
+ * The stock SM6150 firmware memory map differs from talos.dtsi (QCS615).
+ * The PIL carve-outs (video/cdsp/adsp/gpu) are moved to the stock addresses
+ * by sm6150-meizu-m1923-modem.dtsi (ml-modem), which the full board dts
+ * includes. The minimal dts does the same move itself, see below.
+ */
+
+/ {
+	chassis-type = "handset";
+
+	/* ABL picks the appended DTB by these (stock base DTB: <355 0>, <0 0>) */
+	qcom,msm-id = <355 0>;		/* SM6150 */
+	qcom,board-id = <0 0>;
+
+	aliases {
+		mmc0 = &sdhc_1;
+		mmc1 = &sdhc_2;
+		serial0 = &uart0;
+		serial1 = &uart7;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0:115200n8";
+
+		/*
+		 * Bootloader splash. Address/region verified (stock
+		 * cont_splash_region@9c000000, 0x2400000). Format and stride are
+		 * an ASSUMPTION (usual for Qualcomm ABL: a8r8g8b8, 4 bytes/px).
+		 */
+		framebuffer@9c000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x9c000000 0x0 (1080 * 2244 * 4)>;
+			width = <1080>;
+			height = <2244>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
+			memory-region = <&cont_splash_mem>;
+		};
+	};
+
+	clocks {
+		sleep_clk: sleep-clk {
+			compatible = "fixed-clock";
+			clock-frequency = <32764>;
+			#clock-cells = <0>;
+		};
+
+		xo_board_clk: xo-board-clk {
+			compatible = "fixed-clock";
+			clock-frequency = <38400000>;
+			#clock-cells = <0>;
+		};
+	};
+
+	/*
+	 * Stock reserved-memory (verified against the live phone,
+	 * /proc/device-tree/reserved-memory). talos.dtsi only carries
+	 * aop-cmd-db, smem and the PIL regions.
+	 */
+	reserved-memory {
+		hyp_mem: hyp@85700000 {
+			reg = <0x0 0x85700000 0x0 0x600000>;
+			no-map;
+		};
+
+		/* stock xbl_aop 0x85e00000+0x140000 also covers aop-cmd-db@85f20000 */
+		xbl_aop_mem: xbl-aop@85e00000 {
+			reg = <0x0 0x85e00000 0x0 0x120000>;
+			no-map;
+		};
+
+		sec_apps_mem: sec-apps@85fff000 {
+			reg = <0x0 0x85fff000 0x0 0x1000>;
+			no-map;
+		};
+
+		removed_mem: removed@86200000 {
+			reg = <0x0 0x86200000 0x0 0x2d00000>;
+			no-map;
+		};
+
+		camera_mem: camera@8ab00000 {
+			reg = <0x0 0x8ab00000 0x0 0x500000>;
+			no-map;
+		};
+
+		cont_splash_mem: cont-splash@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x2400000>;
+			no-map;
+		};
+
+		qseecom_mem: qseecom@9e400000 {
+			reg = <0x0 0x9e400000 0x0 0x1400000>;
+			no-map;
+		};
+
+		cdsp_sec_mem: cdsp-sec@9f800000 {
+			reg = <0x0 0x9f800000 0x0 0xc00000>;
+			no-map;
+		};
+
+		/* ramoops@a1100000 + wt_region@a1000000 (ml-userspace) */
+#include "sm6150-meizu-m1923-ramoops.dtsi"
+	};
+};
+
+&apps_rsc {
+	/* pm6150: s1/s3 (CX/MX) and l7/l8 (LMX/LCX) are ARC level rails -> rpmhpd */
+	regulators-0 {
+		compatible = "qcom,pm6150-rpmh-regulators";
+		qcom,pmic-id = "a";
+
+		vreg_l1a: ldo1 {
+			regulator-name = "vreg_l1a";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1252000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l2a: ldo2 {
+			regulator-name = "vreg_l2a";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1050000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3a: ldo3 {
+			regulator-name = "vreg_l3a";
+			regulator-min-microvolt = <1000000>;
+			regulator-max-microvolt = <1060000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* QUSB2 PHY vdd */
+		pm6150_l4: vreg_l4a: ldo4 {
+			regulator-name = "vreg_l4a";
+			regulator-min-microvolt = <875000>;
+			regulator-max-microvolt = <975000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5a: ldo5 {
+			regulator-name = "vreg_l5a";
+			regulator-min-microvolt = <2500000>;
+			regulator-max-microvolt = <2970000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l6a: ldo6 {
+			regulator-name = "vreg_l6a";
+			regulator-min-microvolt = <600000>;
+			regulator-max-microvolt = <650000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN3990 vdd-0.8-cx-mx; stock range 400-728 mV, icnss votes 640 mV */
+		vreg_l9a: ldo9 {
+			regulator-name = "vreg_l9a";
+			regulator-min-microvolt = <640000>;
+			regulator-max-microvolt = <640000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* touchscreen vdd */
+		vreg_l10a: ldo10 {
+			regulator-name = "vreg_l10a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1829000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* QUSB2 PHY vdda18 */
+		pm6150_l11: vreg_l11a: ldo11 {
+			regulator-name = "vreg_l11a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1890000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* eMMC vccq */
+		vreg_l12a: ldo12 {
+			regulator-name = "vreg_l12a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1950000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* panel vddio */
+		vreg_l13a: ldo13 {
+			regulator-name = "vreg_l13a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l14a: ldo14 {
+			regulator-name = "vreg_l14a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1850000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l15a: ldo15 {
+			regulator-name = "vreg_l15a";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* stock: init 2.8 V, always-on */
+		vreg_l16a: ldo16 {
+			regulator-name = "vreg_l16a";
+			regulator-min-microvolt = <2430000>;
+			regulator-max-microvolt = <2970000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+			regulator-always-on;
+		};
+
+		/* QUSB2 PHY vdda33 (and stock pdphy vdd) */
+		pm6150_l17: vreg_l17a: ldo17 {
+			regulator-name = "vreg_l17a";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3230000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* panel vdda-3p3 */
+		vreg_l18a: ldo18 {
+			regulator-name = "vreg_l18a";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l19a: ldo19 {
+			regulator-name = "vreg_l19a";
+			regulator-min-microvolt = <2700000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+	};
+
+	/* pm6150l: s2/s7 are level rails (s7c = MSS) -> rpmhpd */
+	regulators-1 {
+		compatible = "qcom,pm6150l-rpmh-regulators";
+		qcom,pmic-id = "c";
+
+		vreg_s1c: smps1 {
+			regulator-name = "vreg_s1c";
+			regulator-min-microvolt = <1128000>;
+			regulator-max-microvolt = <1128000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_s8c: smps8 {
+			regulator-name = "vreg_s8c";
+			regulator-min-microvolt = <1200000>;
+			regulator-max-microvolt = <1400000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN3990 1.8 V XO / BT core */
+		vreg_l1c: ldo1 {
+			regulator-name = "vreg_l1c";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN3990 1.3 V RFA / BT PA */
+		vreg_l2c: ldo2 {
+			regulator-name = "vreg_l2c";
+			regulator-min-microvolt = <1304000>;
+			regulator-max-microvolt = <1304000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l3c: ldo3 {
+			regulator-name = "vreg_l3c";
+			regulator-min-microvolt = <1232000>;
+			regulator-max-microvolt = <1260000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l4c: ldo4 {
+			regulator-name = "vreg_l4c";
+			regulator-min-microvolt = <1650000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l5c: ldo5 {
+			regulator-name = "vreg_l5c";
+			regulator-min-microvolt = <1650000>;
+			regulator-max-microvolt = <2950000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* microSD vqmmc (1.8/2.95 V switching) */
+		vreg_l6c: ldo6 {
+			regulator-name = "vreg_l6c";
+			regulator-min-microvolt = <1650000>;
+			regulator-max-microvolt = <3100000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* touchscreen avdd */
+		vreg_l7c: ldo7 {
+			regulator-name = "vreg_l7c";
+			regulator-min-microvolt = <3000000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_l8c: ldo8 {
+			regulator-name = "vreg_l8c";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1900000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* microSD vmmc */
+		vreg_l9c: ldo9 {
+			regulator-name = "vreg_l9c";
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* WCN3990 3.3 V CH0 / BT LDO */
+		vreg_l10c: ldo10 {
+			regulator-name = "vreg_l10c";
+			regulator-min-microvolt = <3200000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* eMMC vcc */
+		vreg_l11c: ldo11 {
+			regulator-name = "vreg_l11c";
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <3312000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		vreg_bob: bob {
+			regulator-name = "vreg_bob";
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
+		};
+	};
+};
+
+&pm6150_pwrkey {
+	status = "okay";
+};
+
+&pm6150_resin {
+	linux,code = <KEY_VOLUMEDOWN>;
+	status = "okay";
+};
+
+&qupv3_id_0 {
+	status = "okay";
+};
+
+&qupv3_id_1 {
+	status = "okay";
+};
+
+/* debug console: QUP0 SE0 @880000, gpio16/17 (stock msm_geni_serial console) */
+&uart0 {
+	status = "okay";
+};
+
+/* eMMC (bootdevice 7c4000.sdhci) */
+&sdhc_1 {
+	pinctrl-0 = <&sdc1_state_on>;
+	pinctrl-1 = <&sdc1_state_off>;
+	pinctrl-names = "default", "sleep";
+
+	bus-width = <8>;
+	mmc-ddr-1_8v;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	/* CQE hangs the whole SoC silently under sustained eMMC I/O */
+	/delete-property/ supports-cqe;
+	vmmc-supply = <&vreg_l11c>;
+	vqmmc-supply = <&vreg_l12a>;
+
+	non-removable;
+	no-sd;
+	no-sdio;
+
+	status = "okay";
+};
+
+/* microSD */
+&sdhc_2 {
+	pinctrl-0 = <&sdc2_state_on>, <&sdc2_card_det_n>;
+	pinctrl-1 = <&sdc2_state_off>, <&sdc2_card_det_n>;
+	pinctrl-names = "default", "sleep";
+
+	bus-width = <4>;
+	/* stock cd-gpios flag is 0 (active high); verify with a card inserted */
+	cd-gpios = <&tlmm 99 GPIO_ACTIVE_HIGH>;
+	vmmc-supply = <&vreg_l9c>;
+	vqmmc-supply = <&vreg_l6c>;
+
+	no-mmc;
+	no-sdio;
+
+	status = "okay";
+};
+
+/* PMIC RTC/ADC/thermal, battery and charger monitor (ml-power) */
+#include "sm6150-meizu-m1923-power.dtsi"
+
+/* USB: HS-only, peripheral for the first boot (ml-power) */
+#include "sm6150-meizu-m1923-usb.dtsi"
+
+/*
+ * Some TLMM GPIOs are owned by TZ (XPU protected); touching them, even the
+ * gpiolib direction read at probe, resets the SoC (bootreason TZ-xpu-uio).
+ *
+ * Step 1 (ml-gpio): keep everything reserved except the pins the stock
+ * Linux (4.14, msm-4.14 DT) drives itself, so they cannot be TZ-owned:
+ *   4, 5   i2c1 (QUP0 SE1) touchscreen SDA/SCL
+ *   16, 17 uart0 (QUP0 SE0) debug console TX/RX
+ *   88, 89 touchscreen reset / irq
+ *   90, 91 panel TE / reset
+ *   99     microSD card detect
+ *
+ * Step 2 (ml-gpio2): additionally free pins the stock Linux drives and that
+ * other subsystems need:
+ *   10-13  BT HCI uart (QUP1 SE3), 14, 15 i2c amp/NFC (QUP1 SE5)
+ *   18, 19 i2c charger (QUP0 SE3)
+ *   28-30  camera MCLK, 32-35 CCI i2c, 37, 38, 45-47 camera reset/LDO/flash
+ * Hardware evidence (/dev/mem read of the pin ctl register): gpio16 and
+ * gpio88 read fine; gpio0 read resets the phone (TZ-noc-err), so QUP0 SE2
+ * (0-3, fingerprint SPI) stays reserved. All other pins are unprobed:
+ * they are reserved either because the stock Linux does not use them or
+ * because nothing needs them yet (6-9, 20-27, 31, 36, 39-44, 48-87,
+ * 92-98, 100-122).
+ */
+&tlmm {
+	gpio-reserved-ranges = <0 4>, <6 4>, <20 8>, <31 1>, <36 1>, <39 6>, <48 40>,
+				<92 7>, <100 23>;
+
+	sdc2_card_det_n: sdc2-card-det-state {
+		pins = "gpio99";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+};
+
+/*
+ * aggre1_noc and mmss_noc: QoS stays OFF on this board. Programming the
+ * QoS registers at probe hangs the bus and the secure watchdog fires
+ * (TZ-sec-wdt-timer-trig; last pstore line is the aggre1 probe).
+ * Port offsets were checked against the stock msm-bus DT and match.
+ * Verified with read-only /dev/mem accesses on a running system: the
+ * QOSGEN_MAINCTL registers of powered aggre1 ports (cnoc, qup0, qup1,
+ * sdc1, usb3) read back fine. Not yet proven which port hangs; most likely
+ * ports behind collapsed power domains (usb20_sec/emac/pcie GDSCs are off,
+ * QDSS, IPA without the IP0 BCM vote) and, for mmss, all ports while MM1
+ * is not voted (stock msm-bus votes "qcom,node-qos-bcms" MM1/IP0 before
+ * touching QoS). Without "reg" icc-rpmh skips QoS but still registers the
+ * providers and votes bandwidth (verified: interconnect_summary).
+ */
+&aggre1_noc {
+	/delete-property/ reg;
+};
+
+&mmss_noc {
+	/delete-property/ reg;
+};

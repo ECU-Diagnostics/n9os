@@ -1,0 +1,307 @@
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2,6 +2,8 @@
+ // Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
+ 
+ #include <linux/module.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
+ #include <linux/init.h>
+ #include <linux/clk.h>
+ #include <linux/io.h>
+@@ -17,6 +19,28 @@
+ 
+ #include "lpass-macro-common.h"
+ 
++static bool dbg = true;
++module_param(dbg, bool, 0644);
++MODULE_PARM_DESC(dbg, "ml-audio6: log mclk/swclk/runtime-PM/DAPM-event steps");
++/*
++ * n9 q6voice/dmic: on SM6150 (bolero "va-without-decimation") the MSM DMIC
++ * clocks live in the VA macro CSR (VA_TOP_CSR_DMIC{0..3}_CTL); the stock
++ * tx-macro enables them itself. Mainline only does this from the VA macro,
++ * which is not in the capture path here, so the DMICs got no clock.
++ */
++static bool va_dmic_clk = true;
++module_param(va_dmic_clk, bool, 0444);
++MODULE_PARM_DESC(va_dmic_clk, "n9: drive MSM DMIC clocks via VA macro CSR (SM6150)");
++static bool dmic_zg_clear;
++module_param(dmic_zg_clear, bool, 0644);
++MODULE_PARM_DESC(dmic_zg_clear, "n9: clear HPF ZERO_GATE for DMIC decimators after POST_PMU (old v3 behaviour)");
++static uint va_dmic_div = 2;
++module_param(va_dmic_div, uint, 0644);
++MODULE_PARM_DESC(va_dmic_div, "n9: DMIC clk div enum (0=/2 1=/3 2=/4 3=/6 4=/8 5=/16 of 9.6 MHz)");
++#define N9_VA_CSR_DMIC_CFG	0x0094
++#define N9_VA_CSR_DMICn_CTL(n)	(0x0084 + 0x4 * (n))
++#define MCDBG(dev, fmt, ...) do { if (dbg) dev_info((dev), "mcdbg %s: " fmt "\n", __func__, ##__VA_ARGS__); } while (0)
++
+ #define CDC_TX_CLK_RST_CTRL_MCLK_CONTROL (0x0000)
+ #define CDC_TX_MCLK_EN_MASK		BIT(0)
+ #define CDC_TX_MCLK_ENABLE		BIT(0)
+@@ -206,6 +230,21 @@
+ #define TX_MACRO_AMIC_UNMUTE_DELAY_MS	100
+ #define TX_MACRO_DMIC_HPF_DELAY_MS	300
+ #define TX_MACRO_AMIC_HPF_DELAY_MS	300
++/*
++ * n9: AMIC start-up transient. The decimator HPF starts at 150 Hz and drops to
++ * the stored corner after the HPF delay; on m1923 that switch lands while the
++ * WCD ADC/MIC BIAS is still settling and gives ~0.3 s of clipped noise plus a
++ * slow DC tail. Both knobs are writable for live tuning (-1 = stock corner).
++ */
++static int n9_amic_hpf_cf = -1;
++module_param(n9_amic_hpf_cf, int, 0644);
++MODULE_PARM_DESC(n9_amic_hpf_cf, "n9: final AMIC HPF corner (0=4Hz 1=75Hz 2=150Hz, -1=stock)");
++static uint n9_amic_unmute_ms = TX_MACRO_AMIC_UNMUTE_DELAY_MS;
++module_param(n9_amic_unmute_ms, uint, 0644);
++MODULE_PARM_DESC(n9_amic_unmute_ms, "n9: AMIC decimator unmute delay");
++static uint n9_amic_hpf_ms = TX_MACRO_AMIC_HPF_DELAY_MS;
++module_param(n9_amic_hpf_ms, uint, 0644);
++MODULE_PARM_DESC(n9_amic_hpf_ms, "n9: AMIC delay before HPF corner switch");
+ #define MCLK_FREQ		19200000
+ 
+ enum {
+@@ -284,6 +323,10 @@
+ 	int tx_mclk_users;
+ 	bool bcs_enable;
+ 	int dec_mode[NUM_DECIMATORS];
++	void __iomem *va_csr;
++	struct device *va_dev;
++	int va_dmic_cnt[4];
++	u8 va_dmic[NUM_DECIMATORS];	/* DMIC index + 1 clocked for this DEC, 0 = none */
+ 	struct lpass_macro *pds;
+ 	bool bcs_clk_en;
+ };
+@@ -614,6 +657,7 @@
+ static int tx_macro_mclk_enable(struct tx_macro *tx,
+ 				bool mclk_enable)
+ {
++	MCDBG(tx->dev, "enable=%d users_before=%d", mclk_enable, tx->tx_mclk_users);
+ 	struct regmap *regmap = tx->regmap;
+ 	int ret;
+ 
+@@ -692,6 +736,8 @@
+ 	hpf_gate_reg = CDC_TXn_TX_PATH_SEC2(hpf_work->decimator);
+ 
+ 	if (is_amic_enabled(component, tx, hpf_work->decimator)) {
++		if (n9_amic_hpf_cf >= 0 && n9_amic_hpf_cf <= CF_MIN_3DB_150HZ)
++			hpf_cut_off_freq = n9_amic_hpf_cf;
+ 		snd_soc_component_write_field(component,
+ 				dec_cfg_reg,
+ 				CDC_TXn_HPF_CUT_FREQ_MASK,
+@@ -738,6 +784,7 @@
+ static int tx_macro_mclk_event(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+ 
+@@ -908,9 +955,55 @@
+ 	return 1;
+ }
+ 
++static void tx_macro_va_dmic_clk(struct tx_macro *tx, unsigned int dmic, bool on)
++{
++	unsigned int pair = dmic / 2;
++	struct regmap *va_map;
++	void __iomem *ctl;
++	u32 v;
++
++	if (!tx->va_csr || pair > 3)
++		return;
++	ctl = tx->va_csr + N9_VA_CSR_DMICn_CTL(pair);
++	/*
++	 * Go through the VA macro regmap when possible: its runtime resume /
++	 * mclk enable does regcache_sync and would restore the cached reset
++	 * values (DMIC_CFG RESET_ALL_DMICS=1, DMICn_CTL=0) over raw writes.
++	 */
++	va_map = tx->va_dev ? dev_get_regmap(tx->va_dev, NULL) : NULL;
++	if (va_map) {
++		if (on) {
++			if (tx->va_dmic_cnt[pair]++ == 0) {
++				regmap_update_bits(va_map, N9_VA_CSR_DMIC_CFG, 0x80, 0x00);
++				regmap_update_bits(va_map, N9_VA_CSR_DMICn_CTL(pair), 0x0e,
++						   (va_dmic_div & 0x7) << 1);
++				regmap_update_bits(va_map, N9_VA_CSR_DMICn_CTL(pair), 0x01, 0x01);
++			}
++		} else if (tx->va_dmic_cnt[pair] > 0 && --tx->va_dmic_cnt[pair] == 0) {
++			regmap_update_bits(va_map, N9_VA_CSR_DMICn_CTL(pair), 0x01, 0x00);
++		}
++	} else if (on) {
++		if (tx->va_dmic_cnt[pair]++ == 0) {
++			v = readl(tx->va_csr + N9_VA_CSR_DMIC_CFG);
++			writel(v & ~0x80, tx->va_csr + N9_VA_CSR_DMIC_CFG);
++			v = (readl(ctl) & ~0x0f) | ((va_dmic_div & 0x7) << 1);
++			writel(v, ctl);
++			writel(v | 0x1, ctl);
++		}
++	} else if (tx->va_dmic_cnt[pair] > 0 && --tx->va_dmic_cnt[pair] == 0) {
++		writel(readl(ctl) & ~0x1, ctl);
++	}
++	dev_info(tx->dev, "n9 va-dmic(%s): DMIC%u %s cnt=%d ctl=0x%02x VA: MCLK=%02x FS=%02x TOP0=%02x DMCFG=%02x D0..3=%02x %02x %02x %02x\n", va_map ? "regmap" : "raw", dmic,
++		 on ? "on" : "off", tx->va_dmic_cnt[pair], readl(ctl),
++		 readl(tx->va_csr + 0x0), readl(tx->va_csr + 0x4), readl(tx->va_csr + 0x80),
++		 readl(tx->va_csr + N9_VA_CSR_DMIC_CFG), readl(tx->va_csr + 0x84), readl(tx->va_csr + 0x88),
++		 readl(tx->va_csr + 0x8c), readl(tx->va_csr + 0x90));
++}
++
+ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	u8 decimator;
+ 	u16 tx_vol_ctl_reg, dec_cfg_reg, hpf_gate_reg, tx_gain_ctl_reg;
+@@ -929,6 +1022,16 @@
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		if (!(snd_soc_component_read(component,
++				CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator)) & SWR_MIC)) {
++			unsigned int dv = (snd_soc_component_read(component,
++				CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator)) >> 4) & 0xf;
++
++			if (dv >= 1 && dv <= 8 && !tx->va_dmic[decimator]) {
++				tx->va_dmic[decimator] = dv;
++				tx_macro_va_dmic_clk(tx, dv - 1, true);
++			}
++		}
+ 		adc_mux_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG1(decimator);
+ 		if (snd_soc_component_read(component, adc_mux_reg) & SWR_MIC) {
+ 			adc_reg = CDC_TX_INP_MUX_ADC_MUXn_CFG0(decimator);
+@@ -970,8 +1073,8 @@
+ 						      CF_MIN_3DB_150HZ);
+ 
+ 		if (is_amic_enabled(component, tx, decimator)) {
+-			hpf_delay = TX_MACRO_AMIC_HPF_DELAY_MS;
+-			unmute_delay = TX_MACRO_AMIC_UNMUTE_DELAY_MS;
++			hpf_delay = n9_amic_hpf_ms;
++			unmute_delay = n9_amic_unmute_ms;
+ 		}
+ 		/* schedule work queue to Remove Mute */
+ 		queue_delayed_work(system_freezable_wq,
+@@ -1000,6 +1103,19 @@
+ 			 */
+ 			usleep_range(6000, 6010);
+ 		}
++		/*
++		 * n9: bolero 1.x (SM6150) - ZERO_GATE=1 holds the DMIC decimator
++		 * output at zero; the stock driver clears it on POST_PMU and
++		 * leaves it cleared.
++		 */
++		if (va_dmic_clk && dmic_zg_clear && !is_amic_enabled(component, tx, decimator))
++			snd_soc_component_update_bits(component, hpf_gate_reg,
++						      CDC_TXn_HPF_ZERO_GATE_MASK, 0x0);
++		dev_info(tx->dev, "n9 dec%u POST_PMU: SEC2=%02x CTL=%02x CFG0=%02x VOL=%02x\n", decimator,
++			 snd_soc_component_read(component, hpf_gate_reg),
++			 snd_soc_component_read(component, tx_vol_ctl_reg),
++			 snd_soc_component_read(component, dec_cfg_reg),
++			 snd_soc_component_read(component, tx_gain_ctl_reg));
+ 		/* apply gain after decimator is enabled */
+ 		snd_soc_component_write(component, tx_gain_ctl_reg,
+ 			      snd_soc_component_read(component,
+@@ -1049,6 +1165,10 @@
+ 		cancel_delayed_work_sync(&tx->tx_mute_dwork[decimator].dwork);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		if (tx->va_dmic[decimator]) {
++			tx_macro_va_dmic_clk(tx, tx->va_dmic[decimator] - 1, false);
++			tx->va_dmic[decimator] = 0;
++		}
+ 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
+ 					      CDC_TXn_CLK_EN_MASK, 0x0);
+ 		snd_soc_component_write_field(component, dec_cfg_reg,
+@@ -2110,6 +2230,7 @@
+ 
+ static int tx_macro_component_probe(struct snd_soc_component *comp)
+ {
++	MCDBG(comp->dev, "enter");
+ 	struct tx_macro *tx = snd_soc_component_get_drvdata(comp);
+ 	int i, ret;
+ 
+@@ -2145,8 +2266,26 @@
+ 	return 0;
+ }
+ 
++static int swr_div = 1;
++module_param(swr_div, int, 0444);
++MODULE_PARM_DESC(swr_div, "CAF tx_macro_swrm_clock: write SWR_CONTROL[4:2]=0b011 after clk enable (1=yes)");
++
++static void tx_swr_dump(struct tx_macro *tx, const char *tag)
++{
++	unsigned int a = 0xdead, m = 0xdead, f = 0xdead, t = 0xdead;
++
++	regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL, &a);
++	regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_MCLK_CONTROL, &m);
++	regmap_read(tx->regmap, CDC_TX_CLK_RST_CTRL_FS_CNT_CONTROL, &f);
++	regmap_read(tx->regmap, CDC_TX_TOP_CSR_FREQ_MCLK, &t);
++	dev_info(tx->dev, "swr[%s]: SWR_CONTROL=%02x MCLK_CONTROL=%02x FS_CNT=%02x FREQ_MCLK=%02x mclk=%lu npl=%lu\n",
++		 tag, a, m, f, t, tx->mclk ? clk_get_rate(tx->mclk) : 0,
++		 tx->npl ? clk_get_rate(tx->npl) : 0);
++}
++
+ static int swclk_gate_enable(struct clk_hw *hw)
+ {
++	MCDBG(to_tx_macro(hw)->dev, "SWR master clock prepare");
+ 	struct tx_macro *tx = to_tx_macro(hw);
+ 	struct regmap *regmap = tx->regmap;
+ 	int ret;
+@@ -2161,15 +2300,21 @@
+ 		return ret;
+ 	}
+ 
++	tx_swr_dump(tx, "before-en");
+ 	regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
+ 			   CDC_TX_SWR_CLK_EN_MASK,
+ 			   CDC_TX_SWR_CLK_ENABLE);
++	if (swr_div)
++		regmap_update_bits(regmap, CDC_TX_CLK_RST_CTRL_SWR_CONTROL,
++				   0x1C, 0x0C);
++	tx_swr_dump(tx, "after-en");
+ 
+ 	return 0;
+ }
+ 
+ static void swclk_gate_disable(struct clk_hw *hw)
+ {
++	MCDBG(to_tx_macro(hw)->dev, "SWR master clock UNprepare");
+ 	struct tx_macro *tx = to_tx_macro(hw);
+ 	struct regmap *regmap = tx->regmap;
+ 
+@@ -2313,6 +2458,20 @@
+ 	dev_set_drvdata(dev, tx);
+ 
+ 	tx->dev = dev;
++	if (va_dmic_clk) {
++		struct device_node *va_np = of_find_compatible_node(NULL, NULL,
++						"qcom,sm8250-lpass-va-macro");
++
++		if (va_np) {
++			struct platform_device *va_pdev = of_find_device_by_node(va_np);
++
++			tx->va_csr = of_iomap(va_np, 0);
++			if (va_pdev)
++				tx->va_dev = &va_pdev->dev;
++			of_node_put(va_np);
++		}
++		dev_info(dev, "n9 va-dmic: VA CSR %s\n", tx->va_csr ? "mapped" : "NOT found");
++	}
+ 
+ 	/* Set active_decimator default value */
+ 	tx->active_decimator[TX_MACRO_AIF1_CAP] = -1;
+@@ -2394,6 +2553,7 @@
+ 
+ static int tx_macro_runtime_suspend(struct device *dev)
+ {
++	MCDBG(dev, "runtime SUSPEND (pm_clk_suspend gates mclk/npl/fsgen)");
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+@@ -2412,6 +2572,7 @@
+ 
+ static int tx_macro_runtime_resume(struct device *dev)
+ {
++	MCDBG(dev, "runtime RESUME");
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 

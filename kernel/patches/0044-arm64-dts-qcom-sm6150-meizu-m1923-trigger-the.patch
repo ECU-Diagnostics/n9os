@@ -1,0 +1,31 @@
+From 705250a5c6626d967a362e0ad4ed302bb6ca6158 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 02:20:47 +0600
+Subject: [PATCH 44/49] arm64: dts: qcom: sm6150-meizu-m1923: trigger the
+ touchscreen IRQ on falling edge
+
+The Himax firmware pulses the interrupt line per report; with a low
+level trigger most reports were lost (about 20 interrupts during a
+multi-tap and swipe test). The downstream driver requests the line as
+falling edge when the firmware advertises edge mode, which also works
+for a firmware that holds the line low until the report is read.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
+index 2ccf04839..a8b6dceeb 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
+@@ -15,7 +15,7 @@ &i2c1 {
+ 	touchscreen@48 {
+ 		compatible = "himax,hx83112a";
+ 		reg = <0x48>;
+-		interrupts-extended = <&tlmm 89 IRQ_TYPE_LEVEL_LOW>;
++		interrupts-extended = <&tlmm 89 IRQ_TYPE_EDGE_FALLING>;
+ 		reset-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>;
+ 		panel = <&panel>;
+ 		vdd-supply = <&vreg_l10a>;	/* pm6150 L10, 1.8 V */
+

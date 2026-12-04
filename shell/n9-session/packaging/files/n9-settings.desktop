@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Настройки
+Name[ru]=Настройки
+Exec=n9-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;X-N9;
+StartupWMClass=n9-settings
+Comment=Настройки телефона.

@@ -1,0 +1,637 @@
+--- a/sound/soc/codecs/wcd937x.c
++++ b/sound/soc/codecs/wcd937x.c
+@@ -9,11 +9,16 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/pinctrl/devinfo.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/soundwire/sdw.h>
+ #include <linux/slab.h>
++#include <linux/kthread.h>
++#include <linux/ktime.h>
++#include <linux/atomic.h>
+ #include <sound/jack.h>
+ #include <sound/pcm_params.h>
+ #include <sound/pcm.h>
+@@ -238,12 +243,153 @@
+ 	.irq_drv_data = NULL,
+ };
+ 
++static bool late_reset;
++module_param(late_reset, bool, 0444);
++MODULE_PARM_DESC(late_reset, "Skip reset at probe; pulse it in bind with the SWR master clock running (CAF order)");
++
++static unsigned int reset_us = 2000;
++module_param(reset_us, uint, 0444);
++MODULE_PARM_DESC(reset_us, "reset assert time, us (stock ~20)");
++static unsigned int settle_ms = 5;
++module_param(settle_ms, uint, 0444);
++MODULE_PARM_DESC(settle_ms, "wait after reset release, ms (CAF 5)");
++static bool skip_if_attached = true;
++module_param(skip_if_attached, bool, 0444);
++MODULE_PARM_DESC(skip_if_attached, "late_reset: do not pulse reset if the TX slave is already ATTACHED");
++static unsigned int trace_ms = 2000;
++module_param(trace_ms, uint, 0444);
++MODULE_PARM_DESC(trace_ms, "late_reset: log slave status every 100 ms for this long");
++
++
++/* ===================== ml-audio6 instrumentation ===================== */
++static bool dbg = true;
++module_param(dbg, bool, 0644);
++MODULE_PARM_DESC(dbg, "ml-audio6: step/event/status tracing (mcdbg lines) and write ring dump on status change");
++static bool skip_mbhc_start;
++module_param(skip_mbhc_start, bool, 0444);
++MODULE_PARM_DESC(skip_mbhc_start, "candidate fix A: do not call wcd_mbhc_start() from set_jack (jack stays, no plug detect)");
++static bool hold_pm = true;
++module_param(hold_pm, bool, 0444);
++MODULE_PARM_DESC(hold_pm, "candidate fix B: after bind take and never drop runtime-PM refs on codec, both slaves and both masters");
++static bool rescue = true;
++module_param(rescue, bool, 0444);
++MODULE_PARM_DESC(rescue, "candidate fix C: if a slave drops off the bus after bind, pulse reset (masters awake) and let regcache resync");
++static unsigned int rescue_delay_ms = 300;
++module_param(rescue_delay_ms, uint, 0444);
++MODULE_PARM_DESC(rescue_delay_ms, "rescue: wait this long after the drop before the reset pulse");
++static unsigned int rescue_tries = 3;
++module_param(rescue_tries, uint, 0444);
++static unsigned int mon_ms = 25000;
++module_param(mon_ms, uint, 0444);
++MODULE_PARM_DESC(mon_ms, "status monitor (about 0.5 ms poll) runs this long after bind");
++
++/*
++ * B11 fix: the board DT gives this node pinctrl "sleep" = gpio24 output-low.
++ * gpio24 is reset_n (GPIO_ACTIVE_LOW), so every pinctrl_pm_select_sleep_state()
++ * on our component (snd_soc_bind_card tail right after snd_card_register,
++ * soc_pcm_clean on every PCM close, snd_soc_suspend, snd_soc_poweroff)
++ * physically holds the WCD937x in reset and both SoundWire slaves drop.
++ * Upstream sc7280-idp sleep state has no output level. Ignore our sleep state.
++ */
++static bool pin_sleep_guard = true;
++module_param(pin_sleep_guard, bool, 0444);
++MODULE_PARM_DESC(pin_sleep_guard, "B11: ignore pinctrl sleep state of the codec node (it drives reset_n low)");
++
++static struct wcd937x_priv *g_wcd;
++#define WRING 64
++struct wring_e { u64 ns; const char *t; u32 a, b, c; };
++static struct wring_e wring[WRING];
++static atomic_t wpos = ATOMIC_INIT(0);
++
++static void wring_add(const char *t, u32 a, u32 b, u32 c)
++{
++	int i = atomic_inc_return(&wpos) & (WRING - 1);
++
++	wring[i].ns = ktime_get_ns();
++	wring[i].t = t;
++	wring[i].a = a;
++	wring[i].b = b;
++	wring[i].c = c;
++}
++
++static void wring_dump(const char *why)
++{
++	u64 now = ktime_get_ns();
++	int pos = atomic_read(&wpos), i;
++
++	pr_info("mcdbg wcd: ---- ring dump (%s), newest last ----\n", why);
++	for (i = WRING - 1; i >= 0; i--) {
++		struct wring_e *e = &wring[(pos - i) & (WRING - 1)];
++
++		if (!e->t)
++			continue;
++		pr_info("mcdbg wcd:   -%7llu us  %-14s a=%05x b=%02x c=%02x\n",
++			(now - e->ns) / 1000, e->t, e->a, e->b, e->c);
++	}
++}
++
++static int wcd_st_tx(void)
++{
++	return g_wcd && g_wcd->tx_sdw_dev ? g_wcd->tx_sdw_dev->status : -1;
++}
++
++static int wcd_st_rx(void)
++{
++	return g_wcd && g_wcd->rxdev ? dev_to_sdw_dev(g_wcd->rxdev)->status : -1;
++}
++
++static void WSTEP(const char *tag)
++{
++	wring_add(tag, 0, 0, 0);
++	if (dbg)
++		pr_info("mcdbg wcd: STEP %s tx=%d rx=%d\n", tag, wcd_st_tx(), wcd_st_rx());
++}
++
++static void WEVT(struct snd_soc_dapm_widget *w, int event, const char *fn)
++{
++	wring_add(fn, 0, event, 0);
++	if (dbg)
++		pr_info("mcdbg wcd: DAPM-EVENT %s widget='%s' event=0x%x tx=%d rx=%d\n",
++			fn, w->name, event, wcd_st_tx(), wcd_st_rx());
++}
++
++/* every register write done through these two paths in this file lands in the ring */
++static int wdbg_cub(struct snd_soc_component *c, unsigned int reg, unsigned int mask, unsigned int val)
++{
++	wring_add("comp_upd", reg, mask, val);
++	return (snd_soc_component_update_bits)(c, reg, mask, val);
++}
++static int wdbg_cwr(struct snd_soc_component *c, unsigned int reg, unsigned int val)
++{
++	wring_add("comp_wr", reg, 0, val);
++	return (snd_soc_component_write)(c, reg, val);
++}
++static int wdbg_rub(struct regmap *m, unsigned int reg, unsigned int mask, unsigned int val)
++{
++	wring_add("rm_upd", reg, mask, val);
++	return (regmap_update_bits)(m, reg, mask, val);
++}
++static int wdbg_rwr(struct regmap *m, unsigned int reg, unsigned int val)
++{
++	wring_add("rm_wr", reg, 0, val);
++	return (regmap_write)(m, reg, val);
++}
++#define snd_soc_component_update_bits(c, r, m, v) wdbg_cub((c), (r), (m), (v))
++#define snd_soc_component_write(c, r, v) wdbg_cwr((c), (r), (v))
++#define regmap_update_bits(m, r, k, v) wdbg_rub((m), (r), (k), (v))
++#define regmap_write(m, r, v) wdbg_rwr((m), (r), (v))
++/* ===================================================================== */
++
+ static void wcd937x_reset(struct wcd937x_priv *wcd937x)
+ {
+-	gpiod_set_value(wcd937x->reset_gpio, 1);
+-	usleep_range(20, 30);
+-	gpiod_set_value(wcd937x->reset_gpio, 0);
+-	usleep_range(20, 30);
++	gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
++	usleep_range(reset_us, reset_us + 50);
++	pr_info("wcd937x: reset gpio asserted, readback logical=%d\n",
++		gpiod_get_value_cansleep(wcd937x->reset_gpio));
++	gpiod_set_value_cansleep(wcd937x->reset_gpio, 0);
++	usleep_range(settle_ms * 1000, settle_ms * 1000 + 100);
++	pr_info("wcd937x: reset gpio released, readback logical=%d\n",
++		gpiod_get_value_cansleep(wcd937x->reset_gpio));
+ }
+ 
+ static void wcd937x_io_init(struct regmap *regmap)
+@@ -338,6 +484,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	WEVT(w, event, "wcd937x_codec_hphl_dac_event");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -413,6 +560,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	WEVT(w, event, "wcd937x_codec_hphr_dac_event");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -482,6 +630,7 @@
+ 				       struct snd_kcontrol *kcontrol,
+ 				       int event)
+ {
++	WEVT(w, event, "wcd937x_codec_ear_dac_event");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -537,6 +686,7 @@
+ 				       struct snd_kcontrol *kcontrol,
+ 				       int event)
+ {
++	WEVT(w, event, "wcd937x_codec_aux_dac_event");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -579,6 +729,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_hphr_pa");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -648,6 +799,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_hphl_pa");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -716,6 +868,7 @@
+ 				       struct snd_kcontrol *kcontrol,
+ 				       int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_aux_pa");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -775,6 +928,7 @@
+ 				       struct snd_kcontrol *kcontrol,
+ 				       int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_ear_pa");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	int hph_mode = wcd937x->hph_mode;
+@@ -847,6 +1001,7 @@
+ 			      struct snd_kcontrol *kcontrol,
+ 			      int event)
+ {
++	WEVT(w, event, "wcd937x_enable_rx1");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 
+ 	if (event == SND_SOC_DAPM_POST_PMD) {
+@@ -862,6 +1017,7 @@
+ static int wcd937x_enable_rx2(struct snd_soc_dapm_widget *w,
+ 			      struct snd_kcontrol *kcontrol, int event)
+ {
++	WEVT(w, event, "wcd937x_enable_rx2");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 
+ 	if (event == SND_SOC_DAPM_POST_PMD) {
+@@ -878,6 +1034,7 @@
+ 			      struct snd_kcontrol *kcontrol,
+ 			      int event)
+ {
++	WEVT(w, event, "wcd937x_enable_rx3");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 
+ 	if (event == SND_SOC_DAPM_POST_PMD) {
+@@ -895,6 +1052,7 @@
+ static int wcd937x_tx_swr_ctrl(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
++	WEVT(w, event, "wcd937x_tx_swr_ctrl");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 	bool use_amic3 = snd_soc_component_read(component, WCD937X_TX_NEW_TX_CH2_SEL) & BIT(7);
+@@ -910,6 +1068,7 @@
+ static int wcd937x_codec_enable_adc(struct snd_soc_dapm_widget *w,
+ 				    struct snd_kcontrol *kcontrol, int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_adc");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 
+@@ -935,9 +1094,34 @@
+ 	return 0;
+ }
+ 
++/*
++ * n9: stock bolero tx-macro sends BOLERO_WCD_EVT_TX_CH_HOLD_CLEAR ~300 ms
++ * after the decimator starts; that releases the analog TX HPF hold
++ * (ANA_TX_CH2 bit6 = AMIC1, bit5 = AMIC2, ANA_TX_CH3_HPF bit6 = AMIC3).
++ * Mainline never does it, so the ADCs stay held. Do it from here.
++ */
++static unsigned int n9_hold_ms = 300;
++module_param(n9_hold_ms, uint, 0644);
++MODULE_PARM_DESC(n9_hold_ms, "n9: delay before TX HPF hold clear (0 = off)");
++static struct snd_soc_component *n9_hold_comp;
++static void n9_hold_clear_fn(struct work_struct *work)
++{
++	struct snd_soc_component *c = n9_hold_comp;
++
++	if (!c)
++		return;
++	snd_soc_component_update_bits(c, WCD937X_ANA_TX_CH2, BIT(6) | BIT(5), 0x00);
++	snd_soc_component_update_bits(c, WCD937X_ANA_TX_CH3_HPF, BIT(6), 0x00);
++	dev_info(c->dev, "n9 tx hold clear: CH2=%02x CH3_HPF=%02x\n",
++		 snd_soc_component_read(c, WCD937X_ANA_TX_CH2),
++		 snd_soc_component_read(c, WCD937X_ANA_TX_CH3_HPF));
++}
++static DECLARE_DELAYED_WORK(n9_hold_work, n9_hold_clear_fn);
++
+ static int wcd937x_enable_req(struct snd_soc_dapm_widget *w,
+ 			      struct snd_kcontrol *kcontrol, int event)
+ {
++	WEVT(w, event, "wcd937x_enable_req");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
+ 
+@@ -961,8 +1145,12 @@
+ 					      WCD937X_ANA_TX_CH2, BIT(7), BIT(7));
+ 		snd_soc_component_update_bits(component,
+ 					      WCD937X_ANA_TX_CH3, BIT(7), BIT(7));
++		n9_hold_comp = component;
++		if (n9_hold_ms)
++			mod_delayed_work(system_wq, &n9_hold_work, msecs_to_jiffies(n9_hold_ms));
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		cancel_delayed_work_sync(&n9_hold_work);
+ 		snd_soc_component_update_bits(component,
+ 					      WCD937X_ANA_TX_CH1, BIT(7), 0x00);
+ 		snd_soc_component_update_bits(component,
+@@ -993,6 +1181,7 @@
+ 				     struct snd_kcontrol *kcontrol,
+ 				     int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_dmic");
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	u16 dmic_clk_reg;
+ 
+@@ -1168,6 +1357,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_micbias");
+ 	return __wcd937x_codec_enable_micbias(w, event);
+ }
+ 
+@@ -1196,6 +1386,7 @@
+ 					       struct snd_kcontrol *kcontrol,
+ 					       int event)
+ {
++	WEVT(w, event, "wcd937x_codec_enable_micbias_pullup");
+ 	return __wcd937x_codec_enable_micbias_pullup(w, event);
+ }
+ 
+@@ -2021,7 +2212,9 @@
+ 	intr_ids->hph_right_ocp = regmap_irq_get_virq(wcd937x->irq_chip,
+ 						      WCD937X_IRQ_HPHR_OCP_INT);
+ 
++	WSTEP("mbhc_init: before wcd_mbhc_init");
+ 	wcd937x->wcd_mbhc = wcd_mbhc_init(component, &mbhc_cb, intr_ids, wcd_mbhc_fields, true);
++	WSTEP("mbhc_init: after wcd_mbhc_init");
+ 	if (IS_ERR(wcd937x->wcd_mbhc))
+ 		return PTR_ERR(wcd937x->wcd_mbhc);
+ 
+@@ -2498,9 +2691,11 @@
+ 	int i, ret;
+ 	u32 chipid;
+ 
++	WSTEP("codec_probe: enter");
+ 	ret = sdw_slave_wait_for_init(wcd937x->tx_sdw_dev, 5000);
+ 	if (ret)
+ 		return ret;
++	WSTEP("codec_probe: slave init done");
+ 
+ 	snd_soc_component_init_regmap(component, wcd937x->regmap);
+ 	ret = pm_runtime_resume_and_get(dev);
+@@ -2521,12 +2716,16 @@
+ 		return PTR_ERR(wcd937x->clsh_info);
+ 	}
+ 
++	WSTEP("codec_probe: before io_init");
+ 	wcd937x_io_init(wcd937x->regmap);
++	WSTEP("codec_probe: after io_init");
+ 	/* Set all interrupts as edge triggered */
+ 	for (i = 0; i < wcd937x_regmap_irq_chip.num_regs; i++)
+ 		regmap_write(wcd937x->regmap, (WCD937X_DIGITAL_INTR_LEVEL_0 + i), 0);
+ 
++	WSTEP("codec_probe: before pm_runtime_put");
+ 	pm_runtime_put(dev);
++	WSTEP("codec_probe: after pm_runtime_put");
+ 
+ 	wcd937x->hphr_pdm_wd_int = regmap_irq_get_virq(wcd937x->irq_chip,
+ 						       WCD937X_IRQ_HPHR_PDM_WD_INT);
+@@ -2554,11 +2753,13 @@
+ 	if (ret)
+ 		goto err_free_hphl_irq;
+ 
++	WSTEP("codec_probe: wd irqs requested");
+ 	/* Disable watchdog interrupt for HPH and AUX */
+ 	disable_irq_nosync(wcd937x->hphr_pdm_wd_int);
+ 	disable_irq_nosync(wcd937x->hphl_pdm_wd_int);
+ 	disable_irq_nosync(wcd937x->aux_pdm_wd_int);
+ 
++	WSTEP("codec_probe: before 9375 widgets");
+ 	if (chipid == CHIPID_WCD9375) {
+ 		ret = snd_soc_dapm_new_controls(dapm, wcd9375_dapm_widgets,
+ 						ARRAY_SIZE(wcd9375_dapm_widgets));
+@@ -2575,7 +2776,9 @@
+ 		}
+ 	}
+ 
++	WSTEP("codec_probe: before mbhc_init");
+ 	ret = wcd937x_mbhc_init(component);
++	WSTEP("codec_probe: after mbhc_init");
+ 	if (ret) {
+ 		dev_err(component->dev, "mbhc initialization failed\n");
+ 		goto err_free_irqs;
+@@ -2612,10 +2815,19 @@
+ 	struct wcd937x_priv *wcd = dev_get_drvdata(comp->dev);
+ 	int ret = 0;
+ 
+-	if (jack)
+-		ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+-	else
++	WSTEP(jack ? "set_jack: enter (jack)" : "set_jack: enter (NULL)");
++	if (jack) {
++		if (skip_mbhc_start) {
++			dev_info(comp->dev, "mcdbg skip_mbhc_start=1: wcd_mbhc_start NOT called\n");
++		} else {
++			WSTEP("set_jack: before wcd_mbhc_start");
++			ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
++			WSTEP("set_jack: after wcd_mbhc_start");
++		}
++	} else {
+ 		wcd_mbhc_stop(wcd->wcd_mbhc);
++	}
++	WSTEP("set_jack: leave");
+ 
+ 	return ret;
+ }
+@@ -2753,6 +2965,82 @@
+ 	},
+ };
+ 
++static struct task_struct *wcd_mon_task;
++
++static void wcd_rescue_once(struct wcd937x_priv *w, unsigned int try)
++{
++	struct device *mt = w->txdev->parent;
++	struct device *mr = w->rxdev->parent;
++	int i;
++
++	pm_runtime_get_sync(mt);
++	pm_runtime_get_sync(mr);
++	WSTEP("rescue: masters awake, marking regcache dirty");
++	regcache_mark_dirty(w->regmap);
++	WSTEP("rescue: reset pulse");
++	wcd937x_reset(w);
++	for (i = 0; i < 100; i++) {
++		if (w->tx_sdw_dev->status == SDW_SLAVE_ATTACHED &&
++		    dev_to_sdw_dev(w->rxdev)->status == SDW_SLAVE_ATTACHED)
++			break;
++		msleep(10);
++	}
++	dev_info(w->common.dev, "mcdbg rescue try %u: after reset tx=%d rx=%d waited %d ms\n",
++		 try, wcd_st_tx(), wcd_st_rx(), i * 10);
++	pm_runtime_put(mr);
++	pm_runtime_put(mt);
++}
++
++static int wcd_mon_fn(void *data)
++{
++	struct wcd937x_priv *w = data;
++	unsigned long end = jiffies + msecs_to_jiffies(mon_ms);
++	unsigned long lost_at = 0;
++	int ptx = -1, prx = -1;
++	unsigned int tries = 0;
++	bool lost = false;
++
++	while (!kthread_should_stop() && time_before(jiffies, end)) {
++		int tx = wcd_st_tx(), rx = wcd_st_rx();
++
++		if (tx != ptx || rx != prx) {
++			dev_info(w->common.dev, "mcdbg MON status change: tx %d->%d rx %d->%d rst=%d\n",
++				 ptx, tx, prx, rx,
++				 gpiod_get_value_cansleep(w->reset_gpio));
++			if (ptx != -1)
++				wring_dump("status change");
++			if ((ptx == SDW_SLAVE_ATTACHED && tx != SDW_SLAVE_ATTACHED) ||
++			    (prx == SDW_SLAVE_ATTACHED && rx != SDW_SLAVE_ATTACHED)) {
++				lost = true;
++				lost_at = jiffies;
++			}
++			if (tx == SDW_SLAVE_ATTACHED && rx == SDW_SLAVE_ATTACHED)
++				lost = false;
++			ptx = tx;
++			prx = rx;
++		}
++		if (lost && rescue && tries < rescue_tries &&
++		    time_after(jiffies, lost_at + msecs_to_jiffies(rescue_delay_ms))) {
++			wcd_rescue_once(w, ++tries);
++			lost = false;
++			lost_at = jiffies;
++			ptx = prx = -1;
++		}
++		usleep_range(400, 800);
++	}
++	return 0;
++}
++
++static void wcd_hold_pm(struct wcd937x_priv *w)
++{
++	pm_runtime_get_sync(w->common.dev);
++	pm_runtime_get_sync(w->txdev);
++	pm_runtime_get_sync(w->rxdev);
++	pm_runtime_get_sync(w->txdev->parent);
++	pm_runtime_get_sync(w->rxdev->parent);
++	dev_info(w->common.dev, "mcdbg hold_pm: runtime-PM refs taken on codec, tx/rx slaves, both masters\n");
++}
++
+ static int wcd937x_bind(struct device *dev)
+ {
+ 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dev);
+@@ -2787,6 +3075,39 @@
+ 	wcd937x->sdw_priv[AIF1_CAP] = dev_get_drvdata(wcd937x->txdev);
+ 	wcd937x->sdw_priv[AIF1_CAP]->wcd937x = wcd937x;
+ 	wcd937x->tx_sdw_dev = dev_to_sdw_dev(wcd937x->txdev);
++	g_wcd = wcd937x;
++	WSTEP("bind: slaves found");
++
++	if (late_reset) {
++		struct device *mdev = wcd937x->txdev->parent;
++		int i;
++
++		pm_runtime_get_sync(mdev);
++		msleep(50);
++		dev_info(dev, "late reset: master %s awake; BEFORE pulse tx status=%d rx status=%d\n",
++			 dev_name(mdev), wcd937x->tx_sdw_dev->status,
++			 dev_to_sdw_dev(wcd937x->rxdev)->status);
++		if (skip_if_attached && wcd937x->tx_sdw_dev->status == SDW_SLAVE_ATTACHED)
++			dev_info(dev, "tx already ATTACHED, reset pulse skipped\n");
++		else
++			wcd937x_reset(wcd937x);
++		for (i = 0; i < 50; i++) {
++			if (wcd937x->tx_sdw_dev->status == SDW_SLAVE_ATTACHED)
++				break;
++			msleep(10);
++		}
++		dev_info(dev, "after reset: tx status=%d rx status=%d (1=ATTACHED) waited %d ms\n",
++			 wcd937x->tx_sdw_dev->status,
++			 dev_to_sdw_dev(wcd937x->rxdev)->status, i * 10);
++		for (i = 0; i * 100 < trace_ms; i++) {
++			msleep(100);
++			dev_info(dev, "trace +%d ms: tx status=%d rx status=%d\n", (i + 1) * 100,
++				 wcd937x->tx_sdw_dev->status,
++				 dev_to_sdw_dev(wcd937x->rxdev)->status);
++		}
++		pm_runtime_mark_last_busy(mdev);
++		pm_runtime_put_autosuspend(mdev);
++	}
+ 
+ 	/*
+ 	 * As TX is the main CSR reg interface, which should not be suspended first.
+@@ -2838,6 +3159,15 @@
+ 		goto err_remove_link3;
+ 	}
+ 
++	WSTEP("bind: component registered");
++	if (hold_pm)
++		wcd_hold_pm(wcd937x);
++	if (dbg || rescue) {
++		wcd_mon_task = kthread_run(wcd_mon_fn, wcd937x, "wcd-mon");
++		if (IS_ERR(wcd_mon_task))
++			wcd_mon_task = NULL;
++	}
++
+ 	return ret;
+ 
+ err_remove_link3:
+@@ -2859,6 +3189,11 @@
+ {
+ 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dev);
+ 
++	if (wcd_mon_task) {
++		kthread_stop(wcd_mon_task);
++		wcd_mon_task = NULL;
++	}
++	g_wcd = NULL;
+ 	snd_soc_unregister_component(dev);
+ 	device_link_remove(dev, wcd937x->txdev);
+ 	device_link_remove(dev, wcd937x->rxdev);
+@@ -2923,6 +3258,17 @@
+ 		return dev_err_probe(dev, PTR_ERR(wcd937x->reset_gpio),
+ 				     "failed to reset wcd gpio\n");
+ 
++#if defined(CONFIG_PINCTRL) && defined(CONFIG_PM)
++	if (dev->pins && !IS_ERR_OR_NULL(dev->pins->sleep_state)) {
++		if (pin_sleep_guard) {
++			dev->pins->sleep_state = ERR_PTR(-ENODEV);
++			dev_info(dev, "mcdbg pin_sleep_guard: pinctrl sleep state ignored (would assert reset_n)\n");
++		} else {
++			dev_info(dev, "mcdbg pin_sleep_guard=0: pinctrl sleep state kept (asserts reset_n on card register / PCM close)\n");
++		}
++	}
++#endif
++
+ 	wcd937x->us_euro_gpio = devm_gpiod_get_optional(dev, "us-euro", GPIOD_OUT_LOW);
+ 	if (IS_ERR(wcd937x->us_euro_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(wcd937x->us_euro_gpio),
+@@ -2936,6 +3282,18 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+ 
++	for (ret = 0; ret < ARRAY_SIZE(wcd937x_supplies); ret++) {
++		struct regulator *r = regulator_get(dev, wcd937x_supplies[ret]);
++
++		if (IS_ERR(r)) {
++			dev_info(dev, "supply %s: get err %ld\n", wcd937x_supplies[ret], PTR_ERR(r));
++			continue;
++		}
++		dev_info(dev, "supply %s: enabled=%d uV=%d\n", wcd937x_supplies[ret],
++			 regulator_is_enabled(r), regulator_get_voltage(r));
++		regulator_put(r);
++	}
++
+ 	ret = wcd_dt_parse_micbias_info(&wcd937x->common);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "Failed to get micbias\n");
+@@ -2955,7 +3313,8 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	wcd937x_reset(wcd937x);
++	if (!late_reset)
++		wcd937x_reset(wcd937x);
+ 
+ 	ret = component_master_add_with_match(dev, &wcd937x_comp_ops, match);
+ 	if (ret)

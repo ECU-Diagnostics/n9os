@@ -1,0 +1,43 @@
+From 572a5348310e326c2858cc15d6e610fad0e5ed9e Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:27:32 +0600
+Subject: [PATCH 21/49] arm64: dts: qcom: sm6150-meizu-m1923: document why NoC
+ QoS stays off
+
+Record what was checked (stock port offsets match, powered aggre1 QoS
+registers are readable) and the remaining hypothesis (QoS writes to ports
+in collapsed domains / mmss without MM1 vote). Keep reg deleted.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../boot/dts/qcom/sm6150-meizu-m1923-common.dtsi | 16 ++++++++++++----
+ 1 file changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+index 4e6ae9ea0..ee209a4b1 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+@@ -465,10 +465,18 @@ sdc2_card_det_n: sdc2-card-det-state {
+ };
+ 
+ /*
+- * aggre1_noc and mmss_noc: programming QoS registers on this board hangs
+- * the bus and the secure watchdog fires (TZ-sec-wdt-timer-trig), most
+- * likely because firmware leaves the NoC clocks off / locked. Without
+- * "reg" the icc-rpmh driver skips QoS and only votes bandwidth.
++ * aggre1_noc and mmss_noc: QoS stays OFF on this board. Programming the
++ * QoS registers at probe hangs the bus and the secure watchdog fires
++ * (TZ-sec-wdt-timer-trig; last pstore line is the aggre1 probe).
++ * Port offsets were checked against the stock msm-bus DT and match.
++ * Verified with read-only /dev/mem accesses on a running system: the
++ * QOSGEN_MAINCTL registers of powered aggre1 ports (cnoc, qup0, qup1,
++ * sdc1, usb3) read back fine. Not yet proven which port hangs; most likely
++ * ports behind collapsed power domains (usb20_sec/emac/pcie GDSCs are off,
++ * QDSS, IPA without the IP0 BCM vote) and, for mmss, all ports while MM1
++ * is not voted (stock msm-bus votes "qcom,node-qos-bcms" MM1/IP0 before
++ * touching QoS). Without "reg" icc-rpmh skips QoS but still registers the
++ * providers and votes bandwidth (verified: interconnect_summary).
+  */
+ &aggre1_noc {
+ 	/delete-property/ reg;
+

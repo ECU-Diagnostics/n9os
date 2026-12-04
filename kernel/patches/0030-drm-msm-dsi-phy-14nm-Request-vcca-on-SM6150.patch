@@ -1,0 +1,29 @@
+From 73c78d6819a7cdb6b4b34f34e9d0397bff414729 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:15:19 +0600
+Subject: [PATCH 30/49] drm/msm/dsi/phy: 14nm: Request vcca on SM6150
+
+The SM6150 14nm PHY config requests a "vdda" supply, but the binding
+(qcom,dsi-phy-14nm.yaml) and qcs615-ride.dts only provide vcca-supply,
+so the PHY rail silently falls back to a dummy regulator. Use the
+documented name.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
+index a156c7e7c..141a6100e 100644
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_14nm.c
+@@ -1029,7 +1029,7 @@ static const struct regulator_bulk_data dsi_phy_14nm_73p4mA_regulators[] = {
+ };
+ 
+ static const struct regulator_bulk_data dsi_phy_14nm_36mA_regulators[] = {
+-	{ .supply = "vdda", .init_load_uA = 36000 },
++	{ .supply = "vcca", .init_load_uA = 36000 },
+ };
+ 
+ const struct msm_dsi_phy_cfg dsi_phy_14nm_cfgs = {
+

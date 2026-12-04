@@ -1,0 +1,12 @@
+[package]
+name = "n9-qt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Probe: maximized xdg app vs a parented dialog (sctk 0.19)"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.19", default-features = false }
+wayland-client = "0.31"
+libc = "0.2"

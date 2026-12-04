@@ -1,0 +1,45 @@
+From 534743e1eb7ebc1cbee8aa8775035947d705fa9c Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:43:39 +0600
+Subject: [PATCH 25/49] dt-bindings: remoteproc: qcom,sm8150-pas: Add QCS615
+ MPSS
+
+Add qcom,qcs615-mpss-pas with qcom,sm8150-mpss-pas fallback, and make
+the MSS power-domain constraint match via contains so the fallback
+compatible list is accepted.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../bindings/remoteproc/qcom,sm8150-pas.yaml          | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/remoteproc/qcom,sm8150-pas.yaml b/Documentation/devicetree/bindings/remoteproc/qcom,sm8150-pas.yaml
+index 5a7c5f8c9..75c697f71 100644
+--- a/Documentation/devicetree/bindings/remoteproc/qcom,sm8150-pas.yaml
++++ b/Documentation/devicetree/bindings/remoteproc/qcom,sm8150-pas.yaml
+@@ -24,6 +24,10 @@ properties:
+           - enum:
+               - qcom,qcs615-cdsp-pas
+           - const: qcom,sm8150-cdsp-pas
++      - items:
++          - enum:
++              - qcom,qcs615-mpss-pas
++          - const: qcom,sm8150-mpss-pas
+       - enum:
+           - qcom,sc8180x-adsp-pas
+           - qcom,sc8180x-cdsp-pas
+@@ -145,9 +149,10 @@ allOf:
+   - if:
+       properties:
+         compatible:
+-          enum:
+-            - qcom,sc8180x-mpss-pas
+-            - qcom,sm8150-mpss-pas
++          contains:
++            enum:
++              - qcom,sc8180x-mpss-pas
++              - qcom,sm8150-mpss-pas
+     then:
+       properties:
+         power-domains:
+

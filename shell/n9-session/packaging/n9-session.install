@@ -1,0 +1,16 @@
+post_install() {
+  # Каталог состояния: пишет пользователь сессии (greetd запускает n9-session login от него).
+  install -d -m755 /var/lib/n9-session
+  id user >/dev/null 2>&1 && chown user:user /var/lib/n9-session || true
+  echo ":: n9-session установлен, но НИЧЕГО не включено (режим = Plasma, greetd не тронут)."
+  echo "   План выкладки: /usr/share/doc/n9os/DEPLOY.md  (n9-switch install-greetd, затем n9-switch n9)"
+}
+post_upgrade() { post_install; }
+pre_remove() {
+  # Удаление пакета не должно оставлять вход на отсутствующую сессию.
+  echo plasma > /etc/n9/session-mode 2>/dev/null || true
+  if grep -q 'n9-session login' /etc/greetd/config.toml 2>/dev/null && [ -e /etc/greetd/config.toml.pre-n9 ]; then
+    cp /etc/greetd/config.toml.pre-n9 /etc/greetd/config.toml
+    echo ":: greetd config.toml восстановлен из config.toml.pre-n9"
+  fi
+}

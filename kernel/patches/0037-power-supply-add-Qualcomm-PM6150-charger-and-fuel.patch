@@ -1,0 +1,906 @@
+From e49681fce8bdb36e2c9cd6e600ec3ff1f4d45fc9 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:30:10 +0600
+Subject: [PATCH 37/49] power: supply: add Qualcomm PM6150 charger and fuel
+ gauge monitor
+
+The PM6150 PMIC (SM6150/SM7150 phones) has an SMB5 class charger and a
+QGauge (QG) fuel gauge. Boot firmware leaves the charger with a complete
+autonomous setup (CC/CV, AICL, hardware JEITA, die temperature
+regulation, termination, safety timer). Add a small driver that leaves
+this setup alone and:
+
+ - registers a USB and a battery power supply: input presence, APSD
+   type, input voltage/current and limit; battery status, health,
+   voltage and current from the QG ADC, temperature from the battery
+   NTC, and a capacity estimate from the open-circuit voltage
+   (V - I * Rbat) and the monitored battery's OCV tables;
+ - lowers the float voltage and fast charge current at probe time only
+   if they exceed the monitored battery's limits;
+ - acts as a thermal backstop, like the downstream
+   SW_THERM_REGULATION_WA: it suspends USB input when the connector
+   thermistor reaches 70 C (resume at 60 C) and pauses charging when the
+   battery is at or above 55 C or at or below -2 C.
+
+Register offsets and bit names come from the downstream CAF msm-4.14
+smb5-reg.h and qg-reg.h (Copyright (c) 2018-2019 The Linux
+Foundation); the code is new.
+
+Tested on Meizu Note 9 (m1923) with a runtime overlay: status Charging,
+voltage 4.409 V, current +205 mA, OCV 4.374 V, capacity 99 %,
+temperature 35.0 C; USB online, 4.93 V, ICL 1.1 A.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ drivers/power/supply/Kconfig               |  15 +
+ drivers/power/supply/Makefile              |   1 +
+ drivers/power/supply/qcom_pm6150_charger.c | 821 +++++++++++++++++++++
+ 3 files changed, 837 insertions(+)
+ create mode 100644 drivers/power/supply/qcom_pm6150_charger.c
+
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index ee7dc5f26..69021314c 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1182,6 +1182,21 @@ config CHARGER_QCOM_SMB2
+ 	  adds support for the SMB2 switch mode battery charger found
+ 	  in PMI8998 and related PMICs.
+ 
++config CHARGER_QCOM_PM6150
++	tristate "Qualcomm PM6150 charger and fuel gauge monitor"
++	depends on MFD_SPMI_PMIC || COMPILE_TEST
++	depends on IIO
++	help
++	  Say Y here to enable a monitoring driver for the SMB5 charger and
++	  the QGauge fuel gauge in the Qualcomm PM6150 PMIC. Charging itself
++	  is done autonomously by the hardware with the configuration left by
++	  the boot firmware; the driver reports USB input and battery state,
++	  estimates the capacity from the open-circuit voltage and acts as a
++	  thermal backstop.
++
++	  This driver can also be built as a module. If so, the module
++	  will be called qcom_pm6150_charger.
++
+ config FUEL_GAUGE_MM8013
+ 	tristate "Mitsumi MM8013 fuel gauge driver"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index f3c0d1006..da28197b4 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -132,6 +132,7 @@ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_CHARGER_QCOM_PM6150)	+= qcom_pm6150_charger.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
+diff --git a/drivers/power/supply/qcom_pm6150_charger.c b/drivers/power/supply/qcom_pm6150_charger.c
+new file mode 100644
+index 000000000..08cff3013
+--- /dev/null
++++ b/drivers/power/supply/qcom_pm6150_charger.c
+@@ -0,0 +1,821 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Monitoring driver for the SMB5 class charger and the QGauge (QG) fuel
++ * gauge in the Qualcomm PM6150 PMIC.
++ *
++ * Register offsets and bit names come from the downstream CAF msm-4.14
++ * drivers (drivers/power/supply/qcom/smb5-reg.h and qg-reg.h,
++ * Copyright (c) 2018-2019 The Linux Foundation). The logic is new.
++ *
++ * Boot firmware leaves the charger hardware with a complete, autonomous
++ * charging setup: CC/CV with a float voltage, a fast-charge current, input
++ * current limiting (AICL), hardware JEITA, die-temperature regulation,
++ * termination and a safety timer. On purpose, this driver does not
++ * re-implement or replace that setup. It does three things:
++ *
++ *  - report USB input and battery state through the power supply class
++ *    (voltage and current come from the QG ADC, temperature from the
++ *    battery NTC, and capacity is estimated from the open-circuit voltage
++ *    with the monitored battery's OCV tables);
++ *  - at probe time, check the float voltage and fast-charge current against
++ *    the monitored battery's limits, and lower them if they are above;
++ *  - act as a software thermal backstop like the CAF SW_THERM_REGULATION_WA
++ *    used on PM6150: it suspends the USB input when the connector
++ *    thermistor overheats, and pauses charging when the battery is too
++ *    hot or too cold.
++ *
++ * In normal operation the driver writes no other charger register.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/devm-helpers.h>
++#include <linux/iio/consumer.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++/* CHGR peripheral (base + 0x000) */
++#define CHGR_STATUS_1			0x006
++#define  CHGR_STATUS_MASK		GENMASK(2, 0)
++#define CHGR_STATUS_2			0x007
++#define  CHGR_STATUS_2_BAT_OV		BIT(1)
++#define CHGR_STATUS_7			0x00d
++#define  CHGR_STATUS_7_HOT_SOFT		BIT(5)
++#define  CHGR_STATUS_7_COLD_SOFT	BIT(4)
++#define  CHGR_STATUS_7_TOO_HOT		BIT(3)
++#define  CHGR_STATUS_7_TOO_COLD		BIT(2)
++#define CHGR_CHARGING_PAUSE_CMD		0x043
++#define  CHGR_PAUSE_BIT			BIT(0)
++#define CHGR_FCC_CFG			0x061
++#define  CHGR_FCC_STEP_UA		50000
++#define CHGR_FV_CFG			0x070
++#define  CHGR_FV_MIN_UV			3600000
++#define  CHGR_FV_STEP_UV		10000
++
++/* DCDC peripheral (base + 0x100) */
++#define DCDC_AICL_ICL_STATUS		0x108
++#define  DCDC_ICL_STEP_UA		50000
++#define DCDC_POWER_PATH_STATUS		0x10b
++#define  DCDC_USBIN_SUSPEND_STS		BIT(6)
++#define  DCDC_USE_USBIN			BIT(4)
++#define  DCDC_VALID_INPUT		BIT(0)
++#define DCDC_CMD_OTG			0x140
++#define  DCDC_OTG_EN			BIT(0)
++
++/* USBIN peripheral (base + 0x300) */
++#define USBIN_APSD_RESULT		0x308
++#define  APSD_FLOAT			BIT(4)
++#define  APSD_DCP			BIT(3)
++#define  APSD_CDP			BIT(2)
++#define  APSD_OCP			BIT(1)
++#define  APSD_SDP			BIT(0)
++#define USBIN_INT_RT_STS		0x310
++#define  USBIN_PLUGIN_RT_STS		BIT(4)
++#define USBIN_CMD_IL			0x340
++#define  USBIN_SUSPEND			BIT(0)
++
++/* MISC peripheral (base + 0x600) */
++#define MISC_DIE_TEMP_STATUS		0x607
++
++/* QG peripheral (second reg entry) */
++#define QG_SUBTYPE			0x05
++#define  QG_ADC_IBAT_5A			0x3
++#define QG_STATUS1			0x08
++#define  QG_BATTERY_PRESENT		BIT(0)
++#define QG_LAST_ADC_V			0xc0
++#define QG_LAST_ADC_I			0xc2
++
++enum {
++	CHG_INHIBIT = 0,
++	CHG_TRICKLE,
++	CHG_PRE,
++	CHG_FULLON,
++	CHG_TAPER,
++	CHG_TERMINATE,
++	CHG_PAUSE,
++	CHG_DISABLE,
++};
++
++#define POLL_MS_ONLINE		5000
++#define POLL_MS_OFFLINE		30000
++
++/* Software thermal backstop, in millidegrees C (CAF PM6150 values). */
++#define CONN_TEMP_SHDN		70000	/* suspend USB input */
++#define CONN_TEMP_RST		60000	/* resume it */
++#define BATT_TEMP_HOT		55000	/* pause charging (HW JEITA is ~45-50) */
++#define BATT_TEMP_HOT_RST	50000
++#define BATT_TEMP_COLD		-2000	/* pause charging below this */
++#define BATT_TEMP_COLD_RST	2000
++
++struct pm6150_chg {
++	struct device *dev;
++	struct regmap *regmap;
++	u32 base;
++	u32 qg_base;
++	bool qg_10a;
++
++	struct power_supply *usb_psy;
++	struct power_supply *bat_psy;
++	struct power_supply_battery_info *info;
++
++	struct iio_channel *usbin_v;
++	struct iio_channel *usbin_i;
++	struct iio_channel *batt_therm;
++	struct iio_channel *conn_therm;
++
++	struct delayed_work work;
++	struct mutex lock;		/* protects the state below */
++
++	int rbat_uohm;
++	int ocv_filt_uv;		/* filtered OCV estimate, 0 = none */
++	int last_capacity;
++	bool last_online;
++	int last_status;
++	bool usb_suspended_by_us;
++	bool paused_by_us;
++};
++
++static int pm6150_read(struct pm6150_chg *chg, u32 off, unsigned int *val)
++{
++	return regmap_read(chg->regmap, chg->base + off, val);
++}
++
++static int pm6150_qg_read16(struct pm6150_chg *chg, u32 off, u16 *val)
++{
++	__le16 raw;
++	int ret;
++
++	ret = regmap_bulk_read(chg->regmap, chg->qg_base + off, &raw, 2);
++	if (ret)
++		return ret;
++	*val = le16_to_cpu(raw);
++	return 0;
++}
++
++static bool pm6150_usb_online(struct pm6150_chg *chg)
++{
++	unsigned int rt, pp, otg;
++
++	if (pm6150_read(chg, USBIN_INT_RT_STS, &rt) ||
++	    pm6150_read(chg, DCDC_POWER_PATH_STATUS, &pp) ||
++	    pm6150_read(chg, DCDC_CMD_OTG, &otg))
++		return false;
++
++	/* While OTG is on, USBIN sees our own VBUS: that is not a supply. */
++	if (otg & DCDC_OTG_EN)
++		return false;
++
++	return (rt & USBIN_PLUGIN_RT_STS) && (pp & DCDC_VALID_INPUT) &&
++	       (pp & DCDC_USE_USBIN);
++}
++
++static int pm6150_vbat_uv(struct pm6150_chg *chg, int *uv)
++{
++	u16 raw;
++	int ret = pm6150_qg_read16(chg, QG_LAST_ADC_V, &raw);
++
++	if (ret)
++		return ret;
++	/* 194.637 uV per LSB (CAF qg-defs.h V_RAW_TO_UV) */
++	*uv = div_u64(194637ULL * raw, 1000);
++	return 0;
++}
++
++/* Battery current, power supply class sign: positive while charging. */
++static int pm6150_ibat_ua(struct pm6150_chg *chg, int *ua)
++{
++	u16 raw;
++	s64 v;
++	int ret = pm6150_qg_read16(chg, QG_LAST_ADC_I, &raw);
++
++	if (ret)
++		return ret;
++	/* 152.588 uA/LSB on 5 A parts, 305.176 uA/LSB on 10 A parts */
++	v = (s64)sign_extend32(raw, 15) * (chg->qg_10a ? 305176 : 152588);
++	/* QG counts discharge as positive */
++	*ua = -(int)div_s64(v, 1000);
++	return 0;
++}
++
++static int pm6150_iio_read(struct iio_channel *ch, int *val)
++{
++	if (!ch)
++		return -ENODATA;
++	return iio_read_channel_processed(ch, val);
++}
++
++static int pm6150_batt_temp(struct pm6150_chg *chg, int *mdegc)
++{
++	return pm6150_iio_read(chg->batt_therm, mdegc);
++}
++
++static int pm6150_ocv_to_capacity(struct pm6150_chg *chg, int ocv_uv)
++{
++	int temp_mdegc, cap;
++
++	if (!chg->info || !chg->info->ocv_table_size[0])
++		goto linear;
++
++	if (pm6150_batt_temp(chg, &temp_mdegc))
++		temp_mdegc = 25000;
++
++	cap = power_supply_batinfo_ocv2cap(chg->info, ocv_uv,
++					   temp_mdegc / 1000);
++	if (cap >= 0)
++		return clamp(cap, 0, 100);
++
++linear:
++	/* Last resort: linear between 3.4 V and 4.35 V */
++	return clamp(DIV_ROUND_CLOSEST(ocv_uv - 3400000, 9500), 0, 100);
++}
++
++static int pm6150_capacity(struct pm6150_chg *chg, bool online, int status)
++{
++	int vbat, ibat, ocv, cap;
++
++	if (pm6150_vbat_uv(chg, &vbat) || pm6150_ibat_ua(chg, &ibat))
++		return chg->last_capacity >= 0 ? chg->last_capacity : -EIO;
++
++	/* V = OCV + I*R while charging, V = OCV - |I|*R while discharging */
++	ocv = vbat - (int)div_s64((s64)ibat * chg->rbat_uohm, 1000000);
++
++	if (!chg->ocv_filt_uv)
++		chg->ocv_filt_uv = ocv;
++	else
++		chg->ocv_filt_uv += (ocv - chg->ocv_filt_uv) / 4;
++
++	cap = pm6150_ocv_to_capacity(chg, chg->ocv_filt_uv);
++
++	if (status == POWER_SUPPLY_STATUS_FULL)
++		cap = 100;
++	else if (cap >= 100)
++		cap = 99;	/* only report 100 % once the charger terminated */
++
++	/* Keep the reported value monotonic in the current direction */
++	if (chg->last_capacity >= 0 && abs(cap - chg->last_capacity) < 5) {
++		if (status == POWER_SUPPLY_STATUS_CHARGING ||
++		    status == POWER_SUPPLY_STATUS_FULL)
++			cap = max(cap, chg->last_capacity);
++		else if (status == POWER_SUPPLY_STATUS_DISCHARGING)
++			cap = min(cap, chg->last_capacity);
++	}
++
++	chg->last_capacity = cap;
++	return cap;
++}
++
++static int pm6150_status(struct pm6150_chg *chg, bool online)
++{
++	unsigned int val;
++
++	if (!online)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++
++	if (pm6150_read(chg, CHGR_STATUS_1, &val))
++		return POWER_SUPPLY_STATUS_UNKNOWN;
++
++	switch (val & CHGR_STATUS_MASK) {
++	case CHG_TRICKLE:
++	case CHG_PRE:
++	case CHG_FULLON:
++	case CHG_TAPER:
++		return POWER_SUPPLY_STATUS_CHARGING;
++	case CHG_TERMINATE:
++		return POWER_SUPPLY_STATUS_FULL;
++	case CHG_INHIBIT:	/* battery already above the inhibit threshold */
++	case CHG_PAUSE:
++	case CHG_DISABLE:
++	default:
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	}
++}
++
++static int pm6150_charge_type(struct pm6150_chg *chg)
++{
++	unsigned int val;
++
++	if (!pm6150_usb_online(chg) || pm6150_read(chg, CHGR_STATUS_1, &val))
++		return POWER_SUPPLY_CHARGE_TYPE_NONE;
++
++	switch (val & CHGR_STATUS_MASK) {
++	case CHG_TRICKLE:
++	case CHG_PRE:
++		return POWER_SUPPLY_CHARGE_TYPE_TRICKLE;
++	case CHG_FULLON:
++		return POWER_SUPPLY_CHARGE_TYPE_FAST;
++	case CHG_TAPER:
++		return POWER_SUPPLY_CHARGE_TYPE_STANDARD;
++	default:
++		return POWER_SUPPLY_CHARGE_TYPE_NONE;
++	}
++}
++
++static int pm6150_health(struct pm6150_chg *chg)
++{
++	unsigned int s2, s7;
++
++	if (pm6150_read(chg, CHGR_STATUS_2, &s2) ||
++	    pm6150_read(chg, CHGR_STATUS_7, &s7))
++		return POWER_SUPPLY_HEALTH_UNKNOWN;
++
++	if (s2 & CHGR_STATUS_2_BAT_OV)
++		return POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	if (s7 & CHGR_STATUS_7_TOO_HOT)
++		return POWER_SUPPLY_HEALTH_OVERHEAT;
++	if (s7 & CHGR_STATUS_7_TOO_COLD)
++		return POWER_SUPPLY_HEALTH_COLD;
++	if (s7 & CHGR_STATUS_7_HOT_SOFT)
++		return POWER_SUPPLY_HEALTH_WARM;
++	if (s7 & CHGR_STATUS_7_COLD_SOFT)
++		return POWER_SUPPLY_HEALTH_COOL;
++	return POWER_SUPPLY_HEALTH_GOOD;
++}
++
++static int pm6150_usb_type(struct pm6150_chg *chg)
++{
++	unsigned int val;
++
++	if (pm6150_read(chg, USBIN_APSD_RESULT, &val))
++		return POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	if (val & APSD_CDP)
++		return POWER_SUPPLY_USB_TYPE_CDP;
++	if (val & (APSD_DCP | APSD_OCP | APSD_FLOAT))
++		return POWER_SUPPLY_USB_TYPE_DCP;
++	if (val & APSD_SDP)
++		return POWER_SUPPLY_USB_TYPE_SDP;
++	return POWER_SUPPLY_USB_TYPE_UNKNOWN;
++}
++
++static const enum power_supply_property pm6150_usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++};
++
++static int pm6150_usb_get(struct power_supply *psy,
++			  enum power_supply_property psp,
++			  union power_supply_propval *val)
++{
++	struct pm6150_chg *chg = power_supply_get_drvdata(psy);
++	unsigned int reg;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = pm6150_usb_online(chg);
++		return 0;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = pm6150_usb_online(chg) ?
++			      pm6150_usb_type(chg) :
++			      POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		/* adc5 already applies the 1/16 prescaler: result is in uV */
++		return pm6150_iio_read(chg->usbin_v, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		/*
++		 * usb_in_i is a current sense voltage: 0.2 V/A while the
++		 * charger works as a buck (CAF smblib_get_prop_usb_current_now).
++		 */
++		if (!pm6150_usb_online(chg)) {
++			val->intval = 0;
++			return 0;
++		}
++		ret = pm6150_iio_read(chg->usbin_i, &val->intval);
++		if (!ret)
++			val->intval *= 5;
++		return ret;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		ret = pm6150_read(chg, DCDC_AICL_ICL_STATUS, &reg);
++		if (ret)
++			return ret;
++		val->intval = reg * DCDC_ICL_STEP_UA;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc pm6150_usb_desc = {
++	.name = "pm6150-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) |
++		     BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP),
++	.properties = pm6150_usb_props,
++	.num_properties = ARRAY_SIZE(pm6150_usb_props),
++	.get_property = pm6150_usb_get,
++};
++
++static const enum power_supply_property pm6150_bat_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
++};
++
++static int pm6150_bat_get(struct power_supply *psy,
++			  enum power_supply_property psp,
++			  union power_supply_propval *val)
++{
++	struct pm6150_chg *chg = power_supply_get_drvdata(psy);
++	struct power_supply_battery_info *info = chg->info;
++	unsigned int reg;
++	int ret = 0;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		val->intval = pm6150_status(chg, pm6150_usb_online(chg));
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		val->intval = pm6150_charge_type(chg);
++		break;
++	case POWER_SUPPLY_PROP_HEALTH:
++		val->intval = pm6150_health(chg);
++		break;
++	case POWER_SUPPLY_PROP_PRESENT:
++		ret = regmap_read(chg->regmap, chg->qg_base + QG_STATUS1, &reg);
++		val->intval = !ret && (reg & QG_BATTERY_PRESENT);
++		ret = 0;
++		break;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		mutex_lock(&chg->lock);
++		if (chg->last_capacity < 0) {
++			bool online = pm6150_usb_online(chg);
++
++			pm6150_capacity(chg, online, pm6150_status(chg, online));
++		}
++		val->intval = chg->last_capacity;
++		mutex_unlock(&chg->lock);
++		if (val->intval < 0)
++			ret = -ENODATA;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
++		mutex_lock(&chg->lock);
++		reg = chg->last_capacity;
++		mutex_unlock(&chg->lock);
++		if ((int)reg < 0)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_UNKNOWN;
++		else if (reg >= 100)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_FULL;
++		else if (reg >= 80)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_HIGH;
++		else if (reg >= 15)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_NORMAL;
++		else if (reg >= 5)
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_LOW;
++		else
++			val->intval = POWER_SUPPLY_CAPACITY_LEVEL_CRITICAL;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = pm6150_vbat_uv(chg, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		mutex_lock(&chg->lock);
++		val->intval = chg->ocv_filt_uv;
++		mutex_unlock(&chg->lock);
++		if (!val->intval)
++			ret = -ENODATA;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = pm6150_ibat_ua(chg, &val->intval);
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		ret = pm6150_batt_temp(chg, &val->intval);
++		if (!ret)
++			val->intval /= 100;	/* tenths of a degree C */
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		ret = pm6150_read(chg, CHGR_FCC_CFG, &reg);
++		val->intval = reg * CHGR_FCC_STEP_UA;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = pm6150_read(chg, CHGR_FV_CFG, &reg);
++		val->intval = CHGR_FV_MIN_UV + reg * CHGR_FV_STEP_UV;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
++		if (!info || info->voltage_max_design_uv <= 0)
++			return -ENODATA;
++		val->intval = info->voltage_max_design_uv;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
++		if (!info || info->voltage_min_design_uv <= 0)
++			return -ENODATA;
++		val->intval = info->voltage_min_design_uv;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!info || info->charge_full_design_uah <= 0)
++			return -ENODATA;
++		val->intval = info->charge_full_design_uah;
++		break;
++	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
++		if (!info || info->energy_full_design_uwh <= 0)
++			return -ENODATA;
++		val->intval = info->energy_full_design_uwh;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return ret;
++}
++
++static const struct power_supply_desc pm6150_bat_desc = {
++	.name = "pm6150-battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = pm6150_bat_props,
++	.num_properties = ARRAY_SIZE(pm6150_bat_props),
++	.get_property = pm6150_bat_get,
++};
++
++static char *pm6150_supplicants[] = { "pm6150-battery" };
++
++static void pm6150_thermal_backstop(struct pm6150_chg *chg, bool online)
++{
++	int conn, batt;
++
++	/* Connector overheating: cut the USB input */
++	if (!pm6150_iio_read(chg->conn_therm, &conn)) {
++		if (!chg->usb_suspended_by_us && conn >= CONN_TEMP_SHDN) {
++			dev_crit(chg->dev, "connector at %d mC, suspending USB input\n",
++				 conn);
++			if (!regmap_set_bits(chg->regmap, chg->base + USBIN_CMD_IL,
++					     USBIN_SUSPEND))
++				chg->usb_suspended_by_us = true;
++		} else if (chg->usb_suspended_by_us && conn <= CONN_TEMP_RST) {
++			dev_info(chg->dev, "connector at %d mC, resuming USB input\n",
++				 conn);
++			if (!regmap_clear_bits(chg->regmap, chg->base + USBIN_CMD_IL,
++					       USBIN_SUSPEND))
++				chg->usb_suspended_by_us = false;
++		}
++	}
++
++	/* Battery outside the safe charging range: pause charging */
++	if (!pm6150_batt_temp(chg, &batt)) {
++		bool bad = batt >= BATT_TEMP_HOT || batt <= BATT_TEMP_COLD;
++		bool good = batt <= BATT_TEMP_HOT_RST && batt >= BATT_TEMP_COLD_RST;
++
++		if (!chg->paused_by_us && bad) {
++			dev_warn(chg->dev, "battery at %d mC, pausing charging\n",
++				 batt);
++			if (!regmap_set_bits(chg->regmap,
++					     chg->base + CHGR_CHARGING_PAUSE_CMD,
++					     CHGR_PAUSE_BIT))
++				chg->paused_by_us = true;
++		} else if (chg->paused_by_us && good) {
++			dev_info(chg->dev, "battery at %d mC, resuming charging\n",
++				 batt);
++			if (!regmap_clear_bits(chg->regmap,
++					       chg->base + CHGR_CHARGING_PAUSE_CMD,
++					       CHGR_PAUSE_BIT))
++				chg->paused_by_us = false;
++		}
++	}
++}
++
++static void pm6150_work(struct work_struct *work)
++{
++	struct pm6150_chg *chg = container_of(to_delayed_work(work),
++					      struct pm6150_chg, work);
++	bool online, changed;
++	int status, cap;
++
++	mutex_lock(&chg->lock);
++	online = pm6150_usb_online(chg);
++	status = pm6150_status(chg, online);
++
++	pm6150_thermal_backstop(chg, online);
++
++	/* Re-estimate quickly after a plug or unplug */
++	if (online != chg->last_online)
++		chg->ocv_filt_uv = 0;
++
++	cap = pm6150_capacity(chg, online, status);
++	changed = online != chg->last_online || status != chg->last_status;
++	chg->last_online = online;
++	chg->last_status = status;
++	mutex_unlock(&chg->lock);
++
++	if (changed)
++		power_supply_changed(chg->usb_psy);
++	power_supply_changed(chg->bat_psy);
++
++	schedule_delayed_work(&chg->work, msecs_to_jiffies(online ?
++			      POLL_MS_ONLINE : POLL_MS_OFFLINE));
++}
++
++/* Lower float voltage / fast charge current to the battery's limits. */
++static int pm6150_clamp_limits(struct pm6150_chg *chg)
++{
++	struct power_supply_battery_info *info = chg->info;
++	unsigned int fv, fcc;
++	int ret, fv_uv, fcc_ua;
++
++	ret = pm6150_read(chg, CHGR_FV_CFG, &fv);
++	if (!ret)
++		ret = pm6150_read(chg, CHGR_FCC_CFG, &fcc);
++	if (ret)
++		return ret;
++
++	fv_uv = CHGR_FV_MIN_UV + fv * CHGR_FV_STEP_UV;
++	fcc_ua = fcc * CHGR_FCC_STEP_UA;
++	dev_info(chg->dev, "firmware setup: float %d uV, fast charge %d uA\n",
++		 fv_uv, fcc_ua);
++
++	if (info && info->constant_charge_voltage_max_uv > 0 &&
++	    fv_uv > info->constant_charge_voltage_max_uv) {
++		fv = (info->constant_charge_voltage_max_uv - CHGR_FV_MIN_UV) /
++		     CHGR_FV_STEP_UV;
++		dev_warn(chg->dev, "lowering float voltage to %d uV\n",
++			 CHGR_FV_MIN_UV + fv * CHGR_FV_STEP_UV);
++		ret = regmap_write(chg->regmap, chg->base + CHGR_FV_CFG, fv);
++		if (ret)
++			return ret;
++	}
++
++	if (info && info->constant_charge_current_max_ua > 0 &&
++	    fcc_ua > info->constant_charge_current_max_ua) {
++		fcc = info->constant_charge_current_max_ua / CHGR_FCC_STEP_UA;
++		dev_warn(chg->dev, "lowering fast charge current to %d uA\n",
++			 fcc * CHGR_FCC_STEP_UA);
++		ret = regmap_write(chg->regmap, chg->base + CHGR_FCC_CFG, fcc);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int pm6150_get_iio(struct pm6150_chg *chg, const char *name,
++			  struct iio_channel **ch)
++{
++	struct iio_channel *c = devm_iio_channel_get(chg->dev, name);
++
++	if (IS_ERR(c)) {
++		if (PTR_ERR(c) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		dev_warn(chg->dev, "no %s channel (%ld)\n", name, PTR_ERR(c));
++		c = NULL;
++	}
++	*ch = c;
++	return 0;
++}
++
++static int pm6150_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {};
++	struct pm6150_chg *chg;
++	unsigned int val;
++	int ret;
++
++	chg = devm_kzalloc(dev, sizeof(*chg), GFP_KERNEL);
++	if (!chg)
++		return -ENOMEM;
++
++	chg->dev = dev;
++	chg->last_capacity = -1;
++	chg->last_status = -1;
++	mutex_init(&chg->lock);
++
++	chg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!chg->regmap)
++		return dev_err_probe(dev, -ENODEV, "no parent regmap\n");
++
++	ret = of_property_read_u32_index(dev->of_node, "reg", 0, &chg->base);
++	if (!ret)
++		ret = of_property_read_u32_index(dev->of_node, "reg", 1,
++						 &chg->qg_base);
++	if (ret)
++		return dev_err_probe(dev, ret, "need charger and QG reg\n");
++
++	ret = regmap_read(chg->regmap, chg->qg_base + QG_SUBTYPE, &val);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot read QG\n");
++	chg->qg_10a = val != QG_ADC_IBAT_5A;
++
++	ret = pm6150_get_iio(chg, "usbin_v", &chg->usbin_v);
++	if (!ret)
++		ret = pm6150_get_iio(chg, "usbin_i", &chg->usbin_i);
++	if (!ret)
++		ret = pm6150_get_iio(chg, "batt_therm", &chg->batt_therm);
++	if (!ret)
++		ret = pm6150_get_iio(chg, "conn_therm", &chg->conn_therm);
++	if (ret)
++		return ret;
++
++	cfg.drv_data = chg;
++	cfg.fwnode = dev_fwnode(dev);
++	chg->bat_psy = devm_power_supply_register(dev, &pm6150_bat_desc, &cfg);
++	if (IS_ERR(chg->bat_psy))
++		return dev_err_probe(dev, PTR_ERR(chg->bat_psy),
++				     "battery registration failed\n");
++
++	ret = power_supply_get_battery_info(chg->bat_psy, &chg->info);
++	if (ret) {
++		dev_warn(dev, "no monitored-battery (%d), limits not checked\n",
++			 ret);
++		chg->info = NULL;
++	}
++
++	chg->rbat_uohm = 150000;
++	if (chg->info && chg->info->factory_internal_resistance_uohm > 0)
++		chg->rbat_uohm = chg->info->factory_internal_resistance_uohm;
++
++	if (!chg->batt_therm)
++		dev_warn(dev, "no battery temperature: only hardware JEITA protects the battery\n");
++
++	ret = pm6150_clamp_limits(chg);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot check charger limits\n");
++
++	cfg.supplied_to = pm6150_supplicants;
++	cfg.num_supplicants = 1;
++	chg->usb_psy = devm_power_supply_register(dev, &pm6150_usb_desc, &cfg);
++	if (IS_ERR(chg->usb_psy))
++		return dev_err_probe(dev, PTR_ERR(chg->usb_psy),
++				     "usb registration failed\n");
++
++	ret = devm_delayed_work_autocancel(dev, &chg->work, pm6150_work);
++	if (ret)
++		return ret;
++
++	platform_set_drvdata(pdev, chg);
++	schedule_delayed_work(&chg->work, 0);
++	return 0;
++}
++
++static void pm6150_remove(struct platform_device *pdev)
++{
++	struct pm6150_chg *chg = platform_get_drvdata(pdev);
++
++	int t;
++
++	cancel_delayed_work_sync(&chg->work);
++
++	/*
++	 * Undo our own suspend/pause, but only if it is no longer too hot or
++	 * cold: otherwise keep the hardware safe and say so.
++	 */
++	if (chg->usb_suspended_by_us) {
++		if (!pm6150_iio_read(chg->conn_therm, &t) && t <= CONN_TEMP_RST)
++			regmap_clear_bits(chg->regmap, chg->base + USBIN_CMD_IL,
++					  USBIN_SUSPEND);
++		else
++			dev_warn(chg->dev, "leaving USB input suspended\n");
++	}
++	if (chg->paused_by_us) {
++		if (!pm6150_batt_temp(chg, &t) && t <= BATT_TEMP_HOT_RST &&
++		    t >= BATT_TEMP_COLD_RST)
++			regmap_clear_bits(chg->regmap,
++					  chg->base + CHGR_CHARGING_PAUSE_CMD,
++					  CHGR_PAUSE_BIT);
++		else
++			dev_warn(chg->dev, "leaving charging paused\n");
++	}
++}
++
++static const struct of_device_id pm6150_chg_of_match[] = {
++	{ .compatible = "qcom,pm6150-charger" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pm6150_chg_of_match);
++
++static struct platform_driver pm6150_chg_driver = {
++	.driver = {
++		.name = "qcom-pm6150-charger",
++		.of_match_table = pm6150_chg_of_match,
++	},
++	.probe = pm6150_probe,
++	.remove = pm6150_remove,
++};
++module_platform_driver(pm6150_chg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PM6150 charger and fuel gauge monitor");
++MODULE_IMPORT_NS("IIO_CONSUMER");
++MODULE_LICENSE("GPL");
+

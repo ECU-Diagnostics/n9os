@@ -1,0 +1,15 @@
+[Unit]
+Description=n9: Telephony Daemon Service (KDE-демон на время перехода; запускается так же, как в Plasma)
+# Без PartOf: остановка n9-session.target не гасит демон (звонок переживает падение композитора).
+After=n9-session.target
+# Если тот же демон уже запущен Plasma-автозапуском — не дублировать (пропуск, не ошибка).
+ConditionPathExists=/usr/lib/kde-telephony-daemon
+StartLimitIntervalSec=0
+
+[Service]
+ExecCondition=/usr/bin/n9-session cond app-org.kde.telephony.daemon@autostart.service
+ExecStartPre=/usr/bin/n9-session mark on kde-telephony
+ExecStart=/usr/lib/kde-telephony-daemon
+ExecStopPost=/usr/bin/n9-session mark off kde-telephony
+Restart=always
+RestartSec=3

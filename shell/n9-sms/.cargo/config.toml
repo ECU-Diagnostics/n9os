@@ -1,0 +1,8 @@
+[target.aarch64-unknown-linux-gnu]
+linker = "clang"
+rustflags = [
+    "-C", "link-arg=--target=aarch64-unknown-linux-gnu",
+    "-C", "link-arg=--sysroot=/opt/n9-armroot",
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "target-cpu=cortex-a55",
+]

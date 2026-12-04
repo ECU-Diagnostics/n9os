@@ -1,0 +1,113 @@
+--- ../q6asm-dai.c.orig	2026-10-24 16:10:14.522710384 +0600
++++ q6asm-dai.c	2026-10-24 16:18:14.839029464 +0600
+@@ -176,6 +176,8 @@
+ 	.descriptor[0].formats = 0,
+ };
+ 
++static int q6asm_dai_queue(struct device *dev, struct snd_pcm_substream *substream);
++
+ static void event_handler(uint32_t opcode, uint32_t token,
+ 			  void *payload, void *priv)
+ {
+@@ -188,7 +190,16 @@
+ 	case ASM_CLIENT_EVENT_CMD_EOS_DONE:
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_WRITE_DONE:
+-		snd_pcm_period_elapsed(substream);
++		/*
++		 * A period freed in the DSP: push periods that a busy glink
++		 * refused in .ack, otherwise playback stalls until the next
++		 * appl_ptr update, which never comes once the ring is full.
++		 */
++		snd_pcm_stream_lock_irq(substream);
++		if (substream->runtime)
++			q6asm_dai_queue(substream->pcm->card->dev, substream);
++		snd_pcm_period_elapsed_under_stream_lock(substream);
++		snd_pcm_stream_unlock_irq(substream);
+ 		break;
+ 	case ASM_CLIENT_EVENT_DATA_READ_DONE:
+ 		snd_pcm_period_elapsed(substream);
+@@ -296,8 +307,11 @@
+ 	}
+ 	if (ret < 0)
+ 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
+-	else
++	else {
++		/* appl_ptr restarts from the hw_ptr after (re-)prepare, e.g. on xrun */
++		prtd->queue_ptr = runtime->control->appl_ptr;
+ 		prtd->state = Q6ASM_STREAM_RUNNING;
++	}
+ 
+ 	return ret;
+ 
+@@ -309,27 +323,47 @@
+ 	return ret;
+ }
+ 
+-static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
++/* called with the stream lock held */
++static int q6asm_dai_queue(struct device *dev, struct snd_pcm_substream *substream)
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
++	snd_pcm_sframes_t pending;
+ 	int i, ret = 0, avail_periods;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
++		pending = runtime->control->appl_ptr - prtd->queue_ptr;
++		if (pending < 0)
++			pending += runtime->boundary;
++		/* never more than one ring ahead: anything else is a stale queue_ptr */
++		if (pending > runtime->buffer_size) {
++			prtd->queue_ptr = runtime->control->appl_ptr;
++			return 0;
++		}
++		avail_periods = pending / runtime->period_size;
+ 		for (i = 0; i < avail_periods; i++) {
+ 			ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
+ 					   prtd->pcm_count, 0, 0, 0);
+ 
++			/* glink TX full: the rest goes out on the next ack */
++			if (ret == -EBUSY || ret == -EAGAIN)
++				return 0;
+ 			if (ret < 0) {
+-				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
++				dev_err_ratelimited(dev, "Error queuing playback buffer %d\n", ret);
+ 				return ret;
+ 			}
+ 			prtd->queue_ptr += runtime->period_size;
++			if (prtd->queue_ptr >= runtime->boundary)
++				prtd->queue_ptr -= runtime->boundary;
+ 		}
+ 	}
+ 
+-	return ret;
++	return 0;
++}
++
++static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
++{
++	return q6asm_dai_queue(component->dev, substream);
+ }
+ 
+ static int q6asm_dai_trigger(struct snd_soc_component *component,
+--- ../q6asm.c.orig	2026-10-24 16:18:07.504326426 +0600
++++ q6asm.c	2026-10-24 16:18:07.518370369 +0600
+@@ -1553,9 +1553,14 @@
+ 	spin_unlock_irqrestore(&ac->lock, flags);
+ 	rc = apr_send_pkt(ac->adev, pkt);
+ 	if (rc == pkt_size)
+-		rc = 0;
++		return 0;
+ 
+-	return rc;
++	/* not sent: give the buffer back so the ring stays in sync with the DSP */
++	spin_lock_irqsave(&ac->lock, flags);
++	port->dsp_buf = write->seq_id;
++	spin_unlock_irqrestore(&ac->lock, flags);
++
++	return rc < 0 ? rc : -EIO;
+ }
+ EXPORT_SYMBOL_GPL(q6asm_write_async);
+ 

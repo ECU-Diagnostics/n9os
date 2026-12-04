@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Meizu Note 9 (m1923) - first-boot (minimal) DT: UART, eMMC, SD, USB gadget,
+ * simple-framebuffer, keys. No remoteprocs, no Wi-Fi, no touch.
+ */
+/dts-v1/;
+
+#include "sm6150-meizu-m1923-common.dtsi"
+#include "sm6150-meizu-m1923-display.dtsi"
+#include "sm6150-meizu-m1923-input.dtsi"
+#include "sm6150-meizu-m1923-gpu.dtsi"
+#include "sm6150-meizu-m1923-audio.dtsi"
+#include "sm6150-meizu-m1923-soc.dtsi"
+
+/* stock SM6150 PIL carve-outs (talos.dtsi has the QCS615 ones) */
+/delete-node/ &pil_video_mem;
+/delete-node/ &rproc_cdsp_mem;
+/delete-node/ &rproc_adsp_mem;
+/delete-node/ &pil_gpu_mem;
+
+/ {
+	model = "Meizu Note 9";
+	compatible = "meizu,m1923", "qcom,qcs615", "qcom,sm6150";
+
+	reserved-memory {
+		/* reserve everything the firmware uses, even if Linux does not drive it */
+		pil_modem_mem: pil-modem@8b000000 {
+			reg = <0x0 0x8b000000 0x0 0x7e00000>;
+			no-map;
+		};
+
+		pil_video_mem: pil-video@92e00000 {
+			reg = <0x0 0x92e00000 0x0 0x500000>;
+			no-map;
+		};
+
+		wlan_msa_mem: wlan-msa@93300000 {
+			reg = <0x0 0x93300000 0x0 0x100000>;
+			no-map;
+		};
+
+		rproc_cdsp_mem: rproc-cdsp@93400000 {
+			reg = <0x0 0x93400000 0x0 0x1e00000>;
+			no-map;
+		};
+
+		rproc_adsp_mem: rproc-adsp@95200000 {
+			reg = <0x0 0x95200000 0x0 0x1e00000>;
+			no-map;
+		};
+
+		ipa_fw_mem: ipa-fw@97000000 {
+			reg = <0x0 0x97000000 0x0 0x15000>;
+			no-map;
+		};
+
+		pil_gpu_mem: pil-gpu@97015000 {
+			reg = <0x0 0x97015000 0x0 0x2000>;
+			no-map;
+		};
+	};
+};
+
+/*
+ * ABL quirk: the bootloader applies an entry of the recovery_dtbo/dtbo table
+ * (qcom,board-id <11 0>, fragment target = <&soc>) onto this DTB with
+ * libufdt, so the DTB is built with -@ (see Makefile). The stock base DTB
+ * also carries these symbol names; ABL was only verified to accept the DTB
+ * with them present, so keep them identical to stock.
+ */
+/ {
+	__symbols__ {
+		CPU0 = "/cpus/cpu@0";
+		CPU1 = "/cpus/cpu@100";
+		CPU2 = "/cpus/cpu@200";
+		CPU3 = "/cpus/cpu@300";
+		CPU4 = "/cpus/cpu@400";
+		CPU5 = "/cpus/cpu@500";
+		CPU6 = "/cpus/cpu@600";
+		CPU7 = "/cpus/cpu@700";
+		memory = "/memory";
+		chosen = "/chosen";
+		psci = "/psci";
+		reserved_memory = "/reserved-memory";
+	};
+};
+
+/* ADSP (audio DSP): stock PAS firmware from the vendor partition, see ml-audio */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm6150/meizu/m1923/adsp.mbn";
+	status = "okay";
+};
+
+/* modem: MPSS, IPA, rmtfs (MPSS/IPA disabled until verified on hardware) */
+#include "sm6150-meizu-m1923-modem.dtsi"
+
+/* PMIC RTC: wakealarm for suspend/alarms (ml-suspend) */
+&pm6150_rtc {
+	wakeup-source;
+	status = "okay";
+};

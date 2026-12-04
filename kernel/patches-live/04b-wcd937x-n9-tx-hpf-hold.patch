@@ -1,0 +1,46 @@
+--- a/sound/soc/codecs/wcd937x.c
++++ b/sound/soc/codecs/wcd937x.c
+@@ -1094,6 +1094,30 @@
+ 	return 0;
+ }
+ 
++/*
++ * n9: stock bolero tx-macro sends BOLERO_WCD_EVT_TX_CH_HOLD_CLEAR ~300 ms
++ * after the decimator starts; that releases the analog TX HPF hold
++ * (ANA_TX_CH2 bit6 = AMIC1, bit5 = AMIC2, ANA_TX_CH3_HPF bit6 = AMIC3).
++ * Mainline never does it, so the ADCs stay held. Do it from here.
++ */
++static unsigned int n9_hold_ms = 300;
++module_param(n9_hold_ms, uint, 0644);
++MODULE_PARM_DESC(n9_hold_ms, "n9: delay before TX HPF hold clear (0 = off)");
++static struct snd_soc_component *n9_hold_comp;
++static void n9_hold_clear_fn(struct work_struct *work)
++{
++	struct snd_soc_component *c = n9_hold_comp;
++
++	if (!c)
++		return;
++	snd_soc_component_update_bits(c, WCD937X_ANA_TX_CH2, BIT(6) | BIT(5), 0x00);
++	snd_soc_component_update_bits(c, WCD937X_ANA_TX_CH3_HPF, BIT(6), 0x00);
++	dev_info(c->dev, "n9 tx hold clear: CH2=%02x CH3_HPF=%02x\n",
++		 snd_soc_component_read(c, WCD937X_ANA_TX_CH2),
++		 snd_soc_component_read(c, WCD937X_ANA_TX_CH3_HPF));
++}
++static DECLARE_DELAYED_WORK(n9_hold_work, n9_hold_clear_fn);
++
+ static int wcd937x_enable_req(struct snd_soc_dapm_widget *w,
+ 			      struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -1121,8 +1145,12 @@
+ 					      WCD937X_ANA_TX_CH2, BIT(7), BIT(7));
+ 		snd_soc_component_update_bits(component,
+ 					      WCD937X_ANA_TX_CH3, BIT(7), BIT(7));
++		n9_hold_comp = component;
++		if (n9_hold_ms)
++			mod_delayed_work(system_wq, &n9_hold_work, msecs_to_jiffies(n9_hold_ms));
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		cancel_delayed_work_sync(&n9_hold_work);
+ 		snd_soc_component_update_bits(component,
+ 					      WCD937X_ANA_TX_CH1, BIT(7), 0x00);
+ 		snd_soc_component_update_bits(component,

@@ -1,0 +1,51 @@
+From c5c26ff57e0ec668d469f624f5d273383e9fdb94 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:44:43 +0600
+Subject: [PATCH 11/49] arm64: dts: qcom: sm6150-meizu-m1923: add Adreno 612
+ GPU enable fragment
+
+Enable the talos.dtsi gpu node on the Meizu Note 9 (SM6150), point the
+zap-shader at the Meizu-signed a612_zap.mdt and move pil_gpu_mem to the
+stock Meizu address 0x97015000 (stock DT gpu_region).
+
+---
+ .../boot/dts/qcom/sm6150-meizu-m1923-gpu.dtsi | 29 +++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-gpu.dtsi
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-gpu.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-gpu.dtsi
+new file mode 100644
+index 000000000..1bcce0ac8
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-gpu.dtsi
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Meizu Note 9 (m1923, SM6150): Adreno 612 GPU + RGMU enable fragment.
++ *
++ * Include from the board .dts AFTER talos.dtsi (which already provides the
++ * gpu, gmu (rgmu), gpucc and adreno_smmu nodes, all status = "disabled").
++ * Stock values taken from the decoded stock DT (msm_gpu: chipid 0x06010200,
++ * pil_gpu: qcom,firmware-name = "a612_zap", qcom,pas-id = 13,
++ * pil_gpu_mem: gpu_region@0x97015000 size 0x2000).
++ */
++
++/*
++ * Meizu/SM6150 stock reserved-memory map puts the GPU zap-shader region at
++ * 0x97015000 (right after ipa_gsi_region@97010000), not at 0x97715000 as in
++ * the QCS615/talos map.  If the board DT reserves its own memory map instead
++ * of inheriting talos.dtsi's, drop this override and define pil_gpu_mem there.
++ */
++&pil_gpu_mem {
++	reg = <0x0 0x97015000 0x0 0x2000>;
++};
++
++&gpu {
++	status = "okay";
++};
++
++&gpu_zap_shader {
++	/* Meizu-signed, copied from phone /vendor/firmware/a612_zap.{mdt,b00..b02} */
++	firmware-name = "qcom/sm6150/meizu/m1923/a612_zap.mdt";
++};
+

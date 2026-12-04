@@ -1,0 +1,28 @@
+From 785631013dc74bc613f527e9514966d9e30d51ff Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 12:08:25 +0600
+Subject: [PATCH 48/49] arm64: dts: qcom: sm6150-meizu-m1923: disable CQE on
+ the eMMC
+
+With the command queue engine enabled on sdhc_1, sustained eMMC I/O
+hangs the whole SoC silently (no oops, no watchdog) within 1-6 minutes.
+Without supports-cqe the same load ran for 25 minutes on hardware.
+
+---
+ arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+index 155e8098c..b6ee45383 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+@@ -409,6 +409,8 @@ &sdhc_1 {
+ 	mmc-ddr-1_8v;
+ 	mmc-hs200-1_8v;
+ 	mmc-hs400-1_8v;
++	/* CQE hangs the whole SoC silently under sustained eMMC I/O */
++	/delete-property/ supports-cqe;
+ 	vmmc-supply = <&vreg_l11c>;
+ 	vqmmc-supply = <&vreg_l12a>;
+ 
+

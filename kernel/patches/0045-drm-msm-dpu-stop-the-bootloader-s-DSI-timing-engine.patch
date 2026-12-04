@@ -1,0 +1,163 @@
+From 252a9f3bcfa196fd45fe9b961e97424e60e5973b Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 03:02:48 +0600
+Subject: [PATCH 45/49] drm/msm/dpu: stop the bootloader's DSI timing engine
+ before the IOMMU attach
+
+The Meizu Note 9 (SM6150) bootloader leaves MDP scanning out its splash
+on INTF_1/DSI0 in video mode. DPU does not know about it: as soon as
+_dpu_kms_mmu_init() attaches msm's own IOMMU domain, the still-running
+SSPP faults on the unmapped splash (cb 11, SID 0x800, iova 0x9c0xxxxx),
+the starved INTF feeds the DSI controller (FIFO / interleave contention
+errors every frame) and the first panel commands, sent by command DMA
+while the stale video stream is still running, time out (-110).
+
+MDP4 and MDP5 have handled this since the beginning by turning the
+interface timing engines off and waiting a frame before attaching the
+IOMMU. Do the same in DPU: create the RM blocks first, stop every DSI
+INTF whose timing engine is running, wait until INTF_STATUS reports it
+stopped plus one frame for the fetch to drain, and only then attach the
+domain. Resetting MDSS through its core BCR instead was tried and made
+the secure side reset the board (bootreason TZ-smmu-flt) on this SoC.
+
+Nothing changes when the bootloader left the display off.
+
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c | 95 ++++++++++++++++++++++---
+ 1 file changed, 85 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+index da3556eb6..893dd0628 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_kms.c
+@@ -10,6 +10,7 @@
+ #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+ 
+ #include <linux/debugfs.h>
++#include <linux/delay.h>
+ #include <linux/dma-buf.h>
+ #include <linux/of_irq.h>
+ #include <linux/pm_opp.h>
+@@ -31,6 +32,7 @@
+ #include "dpu_crtc.h"
+ #include "dpu_encoder.h"
+ #include "dpu_formats.h"
++#include "dpu_hw_intf.h"
+ #include "dpu_hw_vbif.h"
+ #include "dpu_kms.h"
+ #include "dpu_plane.h"
+@@ -1135,6 +1137,76 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
+ 
+ #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
+ 
++/*
++ * Bootloaders with a continuous splash leave a DSI interface timing engine
++ * running, and with it an SSPP fetching the splash buffer. Once msm attaches
++ * its own IOMMU domain to MDP, those fetches fault (the splash is not mapped
++ * there), the starved INTF feeds the DSI controller garbage and the first
++ * panel commands contend with the stale video stream.
++ *
++ * Do what MDP4/MDP5 have always done: stop the timing engines before the
++ * IOMMU attach and let the last frame drain. Only DSI interfaces are
++ * touched; they are the only ones a phone bootloader drives.
++ */
++static void dpu_kms_stop_bootloader_intfs(struct dpu_kms *dpu_kms)
++{
++	struct dpu_hw_intf_status status;
++	bool stopped = false;
++	int i, n;
++
++	for (i = 0; i < ARRAY_SIZE(dpu_kms->rm.hw_intf); i++) {
++		struct dpu_hw_intf *intf = dpu_kms->rm.hw_intf[i];
++
++		if (!intf || intf->cap->type != INTF_DSI ||
++		    !intf->ops.get_status || !intf->ops.enable_timing)
++			continue;
++
++		intf->ops.get_status(intf, &status);
++		if (!status.is_en)
++			continue;
++
++		DRM_DEV_INFO(dpu_kms->dev->dev,
++			     "stopping %s left running by the bootloader\n",
++			     intf->cap->name);
++		intf->ops.enable_timing(intf, 0);
++		stopped = true;
++	}
++
++	if (!stopped)
++		return;
++
++	/*
++	 * The timing engine stops at the end of the current frame. Wait for
++	 * that (up to three 60 Hz frames), then one more frame so that the
++	 * fetch of the last line has completed.
++	 */
++	for (n = 0; n < 10; n++) {
++		bool running = false;
++
++		for (i = 0; i < ARRAY_SIZE(dpu_kms->rm.hw_intf); i++) {
++			struct dpu_hw_intf *intf = dpu_kms->rm.hw_intf[i];
++
++			if (!intf || intf->cap->type != INTF_DSI ||
++			    !intf->ops.get_status)
++				continue;
++
++			intf->ops.get_status(intf, &status);
++			running |= status.is_en;
++		}
++
++		if (!running)
++			break;
++
++		usleep_range(5000, 6000);
++	}
++
++	if (n == 10)
++		DRM_DEV_ERROR(dpu_kms->dev->dev,
++			      "bootloader INTF did not stop\n");
++
++	msleep(20);
++}
++
+ static int dpu_kms_hw_init(struct msm_kms *kms)
+ {
+ 	struct dpu_kms *dpu_kms;
+@@ -1174,16 +1246,6 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 		goto err_pm_put;
+ 	}
+ 
+-	/*
+-	 * Now we need to read the HW catalog and initialize resources such as
+-	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
+-	 */
+-	rc = _dpu_kms_mmu_init(dpu_kms);
+-	if (rc) {
+-		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
+-		goto err_pm_put;
+-	}
+-
+ 	dpu_kms->mdss = qcom_ubwc_config_get_data();
+ 	if (IS_ERR(dpu_kms->mdss)) {
+ 		rc = PTR_ERR(dpu_kms->mdss);
+@@ -1203,6 +1265,19 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
+ 		goto err_pm_put;
+ 	}
+ 
++	/* nothing may fetch through the old mapping once msm's domain is in */
++	dpu_kms_stop_bootloader_intfs(dpu_kms);
++
++	/*
++	 * Now we need to read the HW catalog and initialize resources such as
++	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
++	 */
++	rc = _dpu_kms_mmu_init(dpu_kms);
++	if (rc) {
++		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
++		goto err_pm_put;
++	}
++
+ 	dpu_kms->hw_mdp = dpu_hw_mdptop_init(dev,
+ 					     dpu_kms->catalog->mdp,
+ 					     dpu_kms->mmio,
+

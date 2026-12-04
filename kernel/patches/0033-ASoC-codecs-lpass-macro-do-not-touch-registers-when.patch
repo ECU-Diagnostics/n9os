@@ -1,0 +1,118 @@
+From bc82671cc714b5ec536caafaac999bdd4528dd72 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:57:35 +0600
+Subject: [PATCH 33/49] ASoC: codecs: lpass-macro: do not touch registers when
+ core clocks failed
+
+pm_clk_resume() only logs when an individual clock fails to enable and
+still returns 0. The VA/TX/RX macro runtime resume handlers then leave
+cache-only mode and run regcache_sync() (and probe goes on to read and
+write macro registers) with the macro core clock off.
+
+On SM6150 (Meizu Note 9) this is exactly what happened when the ADSP
+refused the macro clock requests (AFE returned EBADPARAM for the VA core
+clock and EUNSUPPORTED for the HW votes): the following unclocked LPASS
+register accesses hung the bus and the board went down with a TZ secure
+watchdog reset.
+
+Add lpass_macro_pm_clk_resume(), which checks that mclk (and npl, when
+present) are really enabled after pm_clk_resume() and fails the resume
+with -EIO otherwise, and use it in the VA, TX and RX macros. A failing
+first resume makes probe fail cleanly instead of crashing the SoC.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ sound/soc/codecs/lpass-macro-common.h | 30 +++++++++++++++++++++++++++
+ sound/soc/codecs/lpass-rx-macro.c     |  2 +-
+ sound/soc/codecs/lpass-tx-macro.c     |  2 +-
+ sound/soc/codecs/lpass-va-macro.c     |  2 +-
+ 4 files changed, 33 insertions(+), 3 deletions(-)
+
+diff --git a/sound/soc/codecs/lpass-macro-common.h b/sound/soc/codecs/lpass-macro-common.h
+index 10ad68201..883f22230 100644
+--- a/sound/soc/codecs/lpass-macro-common.h
++++ b/sound/soc/codecs/lpass-macro-common.h
+@@ -6,6 +6,11 @@
+ #ifndef __LPASS_MACRO_COMMON_H__
+ #define __LPASS_MACRO_COMMON_H__
+ 
++#include <linux/clk.h>
++#include <linux/clk-provider.h>
++#include <linux/device.h>
++#include <linux/pm_clock.h>
++
+ /* NPL clock is expected */
+ #define LPASS_MACRO_FLAG_HAS_NPL_CLOCK		BIT(0)
+ /* The soundwire block should be internally reset at probe */
+@@ -47,6 +52,31 @@ static inline void lpass_macro_pds_exit_action(void *pds)
+ 	lpass_macro_pds_exit(pds);
+ }
+ 
++/*
++ * pm_clk_resume() only logs a failure to enable an individual clock and
++ * still returns 0.  The macro register blocks are not accessible without
++ * their core clock (an unclocked access hangs the LPASS bus and ends in a
++ * secure watchdog reset), so check that the mandatory clocks really are
++ * running before the caller drops cache-only mode and touches registers.
++ */
++static inline int lpass_macro_pm_clk_resume(struct device *dev,
++					    struct clk *mclk, struct clk *npl)
++{
++	int ret;
++
++	ret = pm_clk_resume(dev);
++	if (ret)
++		return ret;
++
++	if (!__clk_is_enabled(mclk) || (npl && !__clk_is_enabled(npl))) {
++		dev_err(dev, "core clocks failed to enable, keeping registers untouched\n");
++		pm_clk_suspend(dev);
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ static inline const char *lpass_macro_get_codec_version_string(int version)
+ {
+ 	switch (version) {
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+index c41eb8de6..1b8cd9c60 100644
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -3979,7 +3979,7 @@ static int rx_macro_runtime_resume(struct device *dev)
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = lpass_macro_pm_clk_resume(dev, rx->mclk, rx->npl);
+ 	if (ret) {
+ 		regcache_cache_only(rx->regmap, true);
+ 		regcache_mark_dirty(rx->regmap);
+diff --git a/sound/soc/codecs/lpass-tx-macro.c b/sound/soc/codecs/lpass-tx-macro.c
+index 6deaaabe4..b55d37325 100644
+--- a/sound/soc/codecs/lpass-tx-macro.c
++++ b/sound/soc/codecs/lpass-tx-macro.c
+@@ -2415,7 +2415,7 @@ static int tx_macro_runtime_resume(struct device *dev)
+ 	struct tx_macro *tx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = lpass_macro_pm_clk_resume(dev, tx->mclk, tx->npl);
+ 	if (ret) {
+ 		regcache_cache_only(tx->regmap, true);
+ 		regcache_mark_dirty(tx->regmap);
+diff --git a/sound/soc/codecs/lpass-va-macro.c b/sound/soc/codecs/lpass-va-macro.c
+index 03d6434a4..609b027a8 100644
+--- a/sound/soc/codecs/lpass-va-macro.c
++++ b/sound/soc/codecs/lpass-va-macro.c
+@@ -1739,7 +1739,7 @@ static int va_macro_runtime_resume(struct device *dev)
+ 	struct va_macro *va = dev_get_drvdata(dev);
+ 	int ret, sret;
+ 
+-	ret = pm_clk_resume(dev);
++	ret = lpass_macro_pm_clk_resume(dev, va->mclk, va->npl);
+ 	if (ret) {
+ 		regcache_cache_only(va->regmap, true);
+ 		regcache_mark_dirty(va->regmap);
+

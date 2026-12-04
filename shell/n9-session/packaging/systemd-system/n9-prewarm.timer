@@ -1,0 +1,7 @@
+[Unit]
+Description=N9OS: прогрев через 40 с после загрузки
+[Timer]
+OnBootSec=40s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

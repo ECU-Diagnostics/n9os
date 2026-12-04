@@ -1,0 +1,12 @@
+[Unit]
+Description=Note9: mark clean poweroff in misc (charger mode hint)
+DefaultDependencies=no
+Before=systemd-poweroff.service
+ConditionPathExists=/run/n9/boot.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/n9-bootcount mark-poweroff
+
+[Install]
+WantedBy=poweroff.target

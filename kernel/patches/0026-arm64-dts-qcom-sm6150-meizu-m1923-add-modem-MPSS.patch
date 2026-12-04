@@ -1,0 +1,217 @@
+From 112945f759e9765b3c02311e0133054cbe301c29 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:38:53 +0600
+Subject: [PATCH 26/49] arm64: dts: qcom: sm6150-meizu-m1923: add modem (MPSS,
+ IPA, rmtfs)
+
+Add the SM6150 modem subsystem on top of the stock carve-outs already
+defined in the board DT: smp2p-mpss, the MPSS PAS remoteproc
+(qcom,qcs615-mpss-pas, fallback sm8150), IPA v4.2 (sc7180 data, GSI
+firmware loaded by the AP into ipa_fw_mem) and the rmtfs shared memory
+at the address the stock kernel used (0xfdd00000).
+
+MPSS and IPA stay disabled until verified on hardware; they can be
+enabled at runtime with an overlay for testing. Values come from the
+stock Meizu device tree.
+
+Requires: "pmdomain: qcom: rpmhpd: Add MSS power domain to QCS615" and
+the SHM bridge disabled on SM6150 (rmtfs hyp-assign).
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../dts/qcom/sm6150-meizu-m1923-modem.dtsi    | 173 ++++++++++++++++++
+ .../boot/dts/qcom/sm6150-meizu-m1923.dts      |   3 +
+ 2 files changed, 176 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-modem.dtsi
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-modem.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-modem.dtsi
+new file mode 100644
+index 000000000..30210798b
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-modem.dtsi
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Meizu Note 9 (m1923, SM6150) - modem subsystem: MPSS remoteproc, IPA, rmtfs.
++ *
++ * Include AFTER talos.dtsi (qcs615 labels are reused) and after the board
++ * reserved-memory has been fixed to the *stock* SM6150 memory map, see
++ * ../NOTES.md. Not for QCS615-Ride (no MSS there).
++ *
++ * Sources: values from the stock Meizu DT (stock vendor DT,
++ * confirmed live via /proc/device-tree/reserved-memory/modem_region@8b000000),
++ * layout modelled on sm6350.dtsi (mpss) and sc7180.dtsi (IPA v4.2).
++ */
++
++#include <dt-bindings/clock/qcom,rpmh.h>
++#include <dt-bindings/firmware/qcom,scm.h>
++#include <dt-bindings/interconnect/qcom,qcs615-rpmh.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/power/qcom,rpmhpd.h>
++
++/ {
++	smp2p-mpss {
++		compatible = "qcom,smp2p";
++		qcom,smem = <435>, <428>;
++		interrupts = <GIC_SPI 451 IRQ_TYPE_EDGE_RISING 0>;
++		mboxes = <&apss_shared 14>;		/* stock: qcom,ipc = <&apcs 0 14> */
++
++		qcom,local-pid = <0>;
++		qcom,remote-pid = <1>;
++
++		modem_smp2p_out: master-kernel {
++			qcom,entry-name = "master-kernel";
++			#qcom,smem-state-cells = <1>;
++		};
++
++		modem_smp2p_in: slave-kernel {
++			qcom,entry-name = "slave-kernel";
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		ipa_smp2p_out: ipa-ap-to-modem {
++			qcom,entry-name = "ipa";
++			#qcom,smem-state-cells = <1>;
++		};
++
++		ipa_smp2p_in: ipa-modem-to-ap {
++			qcom,entry-name = "ipa";
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++	};
++
++	reserved-memory {
++		/*
++		 * pil_modem_mem (0x8b000000) and ipa_fw_mem (0x97000000, 0x15000 =
++		 * stock ips_fw 0x10000 + ipa_gsi 0x5000) come from the board .dts.
++		 */
++		/*
++		 * Downstream msm_sharedmem allocates this with dma_alloc_coherent()
++		 * and hyp-assigns it to HLOS+MSS_MSA; it landed at 0xfdd00000 on
++		 * the live phone (/sys/class/uio/uio0/maps/map0/addr). A fixed,
++		 * no-map region at the same place is the mainline equivalent.
++		 * Checked 24.10: plain RAM on mainline (only the dynamic 32M CMA is near).
++		 */
++		rmtfs_mem: rmtfs@fdd00000 {
++			compatible = "qcom,rmtfs-mem";
++			reg = <0x0 0xfdd00000 0x0 0x200000>;
++			no-map;
++
++			qcom,client-id = <1>;
++			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
++		};
++	};
++};
++
++
++&remoteproc_cdsp {
++	firmware-name = "qcom/sm6150/meizu/m1923/cdsp.mbn";
++};
++
++/* IPA needs the modem-tables window in IMEM (stock: additional-mapping 0x146a8000+0x2000) */
++&{/soc@0/sram@14680000} {
++	ipa_modem_tables: modem-tables@28000 {
++		reg = <0x28000 0x2000>;
++	};
++};
++
++&soc {
++	remoteproc_mpss: remoteproc@4080000 {
++		compatible = "qcom,qcs615-mpss-pas", "qcom,sm8150-mpss-pas";
++		reg = <0x0 0x04080000 0x0 0x10000>;
++
++		interrupts-extended = <&intc GIC_SPI 266 IRQ_TYPE_EDGE_RISING 0>,
++				      <&modem_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
++				      <&modem_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
++				      <&modem_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
++				      <&modem_smp2p_in 3 IRQ_TYPE_EDGE_RISING>,
++				      <&modem_smp2p_in 7 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "wdog", "fatal", "ready", "handover",
++				  "stop-ack", "shutdown-ack";
++
++		clocks = <&rpmhcc RPMH_CXO_CLK>;
++		clock-names = "xo";
++
++		power-domains = <&rpmhpd RPMHPD_CX>,
++				<&rpmhpd RPMHPD_MSS>;	/* needs patch 0001 */
++		power-domain-names = "cx", "mss";
++
++		memory-region = <&pil_modem_mem>;
++
++		qcom,qmp = <&aoss_qmp>;
++
++		qcom,smem-states = <&modem_smp2p_out 0>;
++		qcom,smem-state-names = "stop";
++
++		/* split mdt+bNN also works; .mbn made by tools/mdt2mbn.py */
++		firmware-name = "qcom/sm6150/meizu/m1923/modem.mbn";
++
++		status = "disabled";
++
++		glink-edge {
++			interrupts = <GIC_SPI 449 IRQ_TYPE_EDGE_RISING 0>;
++			mboxes = <&apss_shared 12>;	/* stock: mboxes = <&apcs 12> "mpss_smem" */
++			label = "modem";
++			qcom,remote-pid = <1>;
++		};
++	};
++
++	ipa: ipa@1e40000 {
++		/* IPA v4.2 / GSI 2.2 - same data as SC7180 (verified, see NOTES.md) */
++		compatible = "qcom,sc7180-ipa";
++
++		iommus = <&apps_smmu 0x1520 0x0>,
++			 <&apps_smmu 0x1522 0x0>;
++		reg = <0x0 0x01e40000 0x0 0x7000>,
++		      <0x0 0x01e47000 0x0 0x2000>,
++		      <0x0 0x01e04000 0x0 0x2c000>;
++		reg-names = "ipa-reg", "ipa-shared", "gsi";
++
++		interrupts-extended = <&intc GIC_SPI 311 IRQ_TYPE_EDGE_RISING 0>,
++				      <&intc GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH 0>,
++				      <&ipa_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
++				      <&ipa_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
++		interrupt-names = "ipa", "gsi", "ipa-clock-query", "ipa-setup-ready";
++
++		clocks = <&rpmhcc RPMH_IPA_CLK>;
++		clock-names = "core";
++
++		interconnects = <&aggre1_noc MASTER_IPA QCOM_ICC_TAG_ALWAYS
++				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
++				<&aggre1_noc MASTER_IPA QCOM_ICC_TAG_ALWAYS
++				 &system_noc SLAVE_IMEM QCOM_ICC_TAG_ALWAYS>,
++				<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ALWAYS
++				 &config_noc SLAVE_IPA_CFG QCOM_ICC_TAG_ALWAYS>;
++		interconnect-names = "memory", "imem", "config";
++
++		qcom,qmp = <&aoss_qmp>;
++
++		qcom,smem-states = <&ipa_smp2p_out 0>,
++				   <&ipa_smp2p_out 1>;
++		qcom,smem-state-names = "ipa-clock-enabled-valid",
++					"ipa-clock-enabled";
++
++		/* stock: qcom,ipa_fws pil-tz (pas-id 15) is loaded by the AP -> "self" */
++		qcom,gsi-loader = "self";
++		memory-region = <&ipa_fw_mem>;
++		firmware-name = "qcom/sm6150/meizu/m1923/ipa_fws.mbn";
++
++		sram = <&ipa_modem_tables>;
++
++		status = "disabled";
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
+index 0d490cbcb..d6b0b4ace 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
+@@ -89,3 +89,6 @@ &remoteproc_adsp {
+ 	firmware-name = "qcom/sm6150/meizu/m1923/adsp.mbn";
+ 	status = "okay";
+ };
++
++/* modem: MPSS, IPA, rmtfs (MPSS/IPA disabled until verified on hardware) */
++#include "sm6150-meizu-m1923-modem.dtsi"
+

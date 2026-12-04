@@ -1,0 +1,51 @@
+#!/bin/sh
+# n9-switch — выбор сессии для СЛЕДУЮЩЕГО входа (скрипт для интегратора, от root).
+#   n9-switch status
+#   n9-switch plasma            следующий вход = Plasma (всегда безопасно)
+#   n9-switch n9 [--force]      следующий вход = N9OS (сбрасывает аварийный флаг; проверяет, что всё на месте)
+#   n9-switch install-greetd    поставить /etc/greetd/config.toml из greetd-n9.toml (бэкап .pre-n9)
+#   n9-switch restore-greetd    вернуть прежний /etc/greetd/config.toml
+# Ни одна команда не перезапускает greetd и не трогает текущую сессию: применяется при следующем входе
+# (или когда интегратор сам выполнит `systemctl restart greetd` — это завершит текущую сессию!).
+set -eu
+MODE=/etc/n9/session-mode
+GREETD=/etc/greetd/config.toml
+SRC=${N9_GREETD_SRC:-/usr/share/n9os/greetd-n9.toml}
+STATE=${N9_STATE_DIR:-/var/lib/n9-session}
+die() { echo "n9-switch: $*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "нужен root"
+cmd=${1:-status}
+case $cmd in
+status)
+  echo "режим: $(cat "$MODE" 2>/dev/null || echo 'plasma (файла нет)')"
+  grep -E '^command' "$GREETD" 2>/dev/null | sort -u | sed 's/^/greetd: /'
+  [ -e "$STATE/force-plasma" ] && echo "АВАРИЙНЫЙ ФЛАГ force-plasma стоит (следующий вход = Plasma, пока не 'n9-switch n9')"
+  [ -x /usr/bin/n9-session ] && /usr/bin/n9-session status || true ;;
+plasma)
+  mkdir -p /etc/n9; echo plasma > "$MODE.tmp"; mv "$MODE.tmp" "$MODE"
+  echo "следующий вход: Plasma" ;;
+n9)
+  miss=""
+  for b in n9-session n9-comp n9-shell n9-notifyd n9-powerd n9-lock; do [ -x "/usr/bin/$b" ] || miss="$miss $b"; done
+  if [ -n "$miss" ] && [ "${2:-}" != "--force" ]; then die "нет в /usr/bin:$miss (или --force)"; fi
+  grep -q 'n9-session login' "$GREETD" 2>/dev/null || { [ "${2:-}" = "--force" ] || die "greetd ещё не переключён на n9-session login: n9-switch install-greetd"; }
+  mkdir -p /etc/n9 "$STATE"
+  rm -f "$STATE/force-plasma" "$STATE/crashes" "$STATE/inflight"
+  echo n9 > "$MODE.tmp"; mv "$MODE.tmp" "$MODE"
+  echo "следующий вход: N9OS (откат: n9-switch plasma; авто-откат при 3 падениях за 2 мин)" ;;
+install-greetd)
+  [ -r "$SRC" ] || die "нет $SRC"
+  [ -e "$GREETD.pre-n9" ] || cp -a "$GREETD" "$GREETD.pre-n9"
+  mkdir -p /etc/n9 "$STATE"
+  [ -e "$MODE" ] || echo plasma > "$MODE"
+  # каталог состояния должен писаться пользователем сессии (greetd запускает login от него)
+  U=$(sed -n 's/^user *= *"\(.*\)"/\1/p' "$SRC" | head -n1)
+  chown "$U:$U" "$STATE" 2>/dev/null || true
+  cp "$SRC" "$GREETD.new" && mv "$GREETD.new" "$GREETD"
+  echo "greetd: config.toml заменён (бэкап $GREETD.pre-n9). Режим: $(cat "$MODE"). greetd НЕ перезапущен." ;;
+restore-greetd)
+  [ -e "$GREETD.pre-n9" ] || die "нет бэкапа $GREETD.pre-n9"
+  cp "$GREETD.pre-n9" "$GREETD.new" && mv "$GREETD.new" "$GREETD"
+  echo "greetd: config.toml восстановлен. greetd НЕ перезапущен." ;;
+*) die "использование: n9-switch status|plasma|n9 [--force]|install-greetd|restore-greetd" ;;
+esac

@@ -1,0 +1,116 @@
+Subject: ASoC: qcom: lpass-rx-macro: enable mcdbg prints used on n9
+
+ml-audio6 leaves the RX macro register path unchanged and turns on
+dbg=true plus MCDBG traces for mclk, SWR clock, runtime PM and DAPM.
+
+diff --git a/sound/soc/codecs/lpass-rx-macro.c b/sound/soc/codecs/lpass-rx-macro.c
+--- a/sound/soc/codecs/lpass-rx-macro.c
++++ b/sound/soc/codecs/lpass-rx-macro.c
+@@ -19,6 +19,11 @@
+ 
+ #include "lpass-macro-common.h"
+ 
++static bool dbg = true;
++module_param(dbg, bool, 0644);
++MODULE_PARM_DESC(dbg, "ml-audio6: log mclk/swclk/runtime-PM/DAPM-event steps");
++#define MCDBG(dev, fmt, ...) do { if (dbg) dev_info((dev), "mcdbg %s: " fmt "\n", __func__, ##__VA_ARGS__); } while (0)
++
+ #define CDC_RX_TOP_TOP_CFG0		(0x0000)
+ #define CDC_RX_TOP_SWR_CTRL		(0x0008)
+ #define CDC_RX_TOP_DEBUG		(0x000C)
+@@ -2033,6 +2038,7 @@
+ 
+ static int rx_macro_mclk_enable(struct rx_macro *rx, bool mclk_enable)
+ {
++	MCDBG(rx->dev, "enable=%d users_before=%d", mclk_enable, rx->rx_mclk_users);
+ 	struct regmap *regmap = rx->regmap;
+ 	int ret;
+ 
+@@ -2079,6 +2085,7 @@
+ static int rx_macro_mclk_event(struct snd_soc_dapm_widget *w,
+ 			       struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 	int ret = 0;
+@@ -2138,6 +2145,7 @@
+ 					struct snd_kcontrol *kcontrol,
+ 					int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 	u16 gain_reg, reg;
+@@ -2774,6 +2782,7 @@
+ static int rx_macro_enable_mix_path(struct snd_soc_dapm_widget *w,
+ 				    struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 	u16 gain_reg, mix_reg;
+@@ -2809,6 +2818,7 @@
+ static int rx_macro_enable_rx_path_clk(struct snd_soc_dapm_widget *w,
+ 				       struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 
+@@ -2834,6 +2844,7 @@
+ static int rx_macro_set_iir_gain(struct snd_soc_dapm_widget *w,
+ 				 struct snd_kcontrol *kcontrol, int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 
+ 	switch (event) {
+@@ -3102,6 +3113,7 @@
+ 				struct snd_kcontrol *kcontrol,
+ 				int event)
+ {
++	MCDBG(snd_soc_dapm_to_component(w->dapm)->dev, "widget='%s' event=0x%x", w->name, event);
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	u16 val, ec_hq_reg;
+ 	int ec_tx = -1;
+@@ -3609,6 +3621,7 @@
+ 
+ static int rx_macro_component_probe(struct snd_soc_component *component)
+ {
++	MCDBG(component->dev, "enter");
+ 	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+ 	struct rx_macro *rx = snd_soc_component_get_drvdata(component);
+ 	const struct snd_soc_dapm_widget *widgets;
+@@ -3672,6 +3685,7 @@
+ 
+ static int swclk_gate_enable(struct clk_hw *hw)
+ {
++	MCDBG(to_rx_macro(hw)->dev, "SWR master clock prepare");
+ 	struct rx_macro *rx = to_rx_macro(hw);
+ 	int ret;
+ 
+@@ -3693,6 +3707,7 @@
+ 
+ static void swclk_gate_disable(struct clk_hw *hw)
+ {
++	MCDBG(to_rx_macro(hw)->dev, "SWR master clock UNprepare");
+ 	struct rx_macro *rx = to_rx_macro(hw);
+ 
+ 	regmap_update_bits(rx->regmap, CDC_RX_CLK_RST_CTRL_SWR_CONTROL, 
+@@ -3958,6 +3973,7 @@
+ 
+ static int rx_macro_runtime_suspend(struct device *dev)
+ {
++	MCDBG(dev, "runtime SUSPEND (pm_clk_suspend gates mclk/npl/fsgen)");
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 
+@@ -3976,6 +3992,7 @@
+ 
+ static int rx_macro_runtime_resume(struct device *dev)
+ {
++	MCDBG(dev, "runtime RESUME");
+ 	struct rx_macro *rx = dev_get_drvdata(dev);
+ 	int ret;
+ 

@@ -1,0 +1,3 @@
+#!/bin/busybox sh
+# resume the boot held by arch.debug=hold
+: >/run/n9/continue && echo "continue requested; init proceeds within 1 s"

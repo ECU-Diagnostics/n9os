@@ -1,0 +1,36 @@
+[package]
+name = "n9-notifyd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "N9OS: сервер уведомлений (org.freedesktop.Notifications 1.2 + org.n9.Notifications1)"
+
+[lib]
+name = "n9_notifyd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "n9-notifyd"
+path = "src/main.rs"
+
+[[bin]]
+name = "n9-notifyctl"
+path = "src/bin/n9-notifyctl.rs"
+
+[dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.17"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+# N9OS: простаивающий поток blocking завершается (см. vendor/blocking/N9OS-PATCH.md)
+[patch.crates-io]
+blocking = { path = "../vendor/blocking" }

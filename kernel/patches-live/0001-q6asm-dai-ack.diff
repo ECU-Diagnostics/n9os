@@ -1,0 +1,56 @@
+--- ../q6asm-dai.c.orig	2026-10-24 16:10:14.522710384 +0600
++++ q6asm-dai.c	2026-10-24 16:10:37.650200007 +0600
+@@ -296,8 +296,11 @@
+ 	}
+ 	if (ret < 0)
+ 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
+-	else
++	else {
++		/* appl_ptr restarts from the hw_ptr after (re-)prepare, e.g. on xrun */
++		prtd->queue_ptr = runtime->control->appl_ptr;
+ 		prtd->state = Q6ASM_STREAM_RUNNING;
++	}
+ 
+ 	return ret;
+ 
+@@ -313,23 +316,37 @@
+ {
+ 	struct snd_pcm_runtime *runtime = substream->runtime;
+ 	struct q6asm_dai_rtd *prtd = runtime->private_data;
++	snd_pcm_sframes_t pending;
+ 	int i, ret = 0, avail_periods;
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
+-		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
++		pending = runtime->control->appl_ptr - prtd->queue_ptr;
++		if (pending < 0)
++			pending += runtime->boundary;
++		/* never more than one ring ahead: anything else is a stale queue_ptr */
++		if (pending > runtime->buffer_size) {
++			prtd->queue_ptr = runtime->control->appl_ptr;
++			return 0;
++		}
++		avail_periods = pending / runtime->period_size;
+ 		for (i = 0; i < avail_periods; i++) {
+ 			ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
+ 					   prtd->pcm_count, 0, 0, 0);
+ 
++			/* glink TX full: the rest goes out on the next ack */
++			if (ret == -EBUSY || ret == -EAGAIN)
++				return 0;
+ 			if (ret < 0) {
+-				dev_err(component->dev, "Error queuing playback buffer %d\n", ret);
++				dev_err_ratelimited(component->dev, "Error queuing playback buffer %d\n", ret);
+ 				return ret;
+ 			}
+ 			prtd->queue_ptr += runtime->period_size;
++			if (prtd->queue_ptr >= runtime->boundary)
++				prtd->queue_ptr -= runtime->boundary;
+ 		}
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static int q6asm_dai_trigger(struct snd_soc_component *component,

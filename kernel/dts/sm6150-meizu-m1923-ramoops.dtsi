@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: GPL-2.0
+// Values copied from the stock SM6150 DTB (boot-live.img, node /reserved-memory/ramoops@a0100000, reg = <0 0xa1100000 0 0x100000>).
+// NB: the stock node NAME says a0100000 but its reg is 0xa1100000 - use reg. Stock also carves wt_region (reg 0xa1000000 1 MiB, node name a0000000) below it - keep both reserved.
+// Include into the m1923 board dts inside &reserved_memory { }.
+		ramoops@a1100000 {
+			compatible = "ramoops";
+			reg = <0x0 0xa1100000 0x0 0x100000>;
+			console-size = <0x80000>;
+			record-size = <0x40000>;
+			ftrace-size = <0x20000>;
+			pmsg-size = <0x20000>;
+			ecc-size = <16>;
+			no-map;
+		};
+		wt_region@a1000000 { /* stock "wt_share_mem", keep out of the kernel's reach */
+			reg = <0x0 0xa1000000 0x0 0x100000>;
+			no-map;
+		};

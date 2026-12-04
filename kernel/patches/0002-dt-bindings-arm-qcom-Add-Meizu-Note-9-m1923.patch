@@ -1,0 +1,32 @@
+From 2c5527b09e1e95e19410412df36deea5cb3a1563 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:46:39 +0600
+Subject: [PATCH 02/49] dt-bindings: arm: qcom: Add Meizu Note 9 (m1923)
+
+Meizu Note 9 (codename m1923) is a phone based on SM6150 (Snapdragon
+675). The qcom,qcs615 compatible is listed as well, since the SoC DT
+is shared with QCS615 (talos.dtsi) and userspace (pd-mapper) keys on it.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ Documentation/devicetree/bindings/arm/qcom.yaml | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/qcom.yaml b/Documentation/devicetree/bindings/arm/qcom.yaml
+index 121ca557c..69b98cac7 100644
+--- a/Documentation/devicetree/bindings/arm/qcom.yaml
++++ b/Documentation/devicetree/bindings/arm/qcom.yaml
+@@ -1092,6 +1092,12 @@ properties:
+           - const: qcom,qcs615
+           - const: qcom,sm6150
+ 
++      - items:
++          - enum:
++              - meizu,m1923
++          - const: qcom,qcs615
++          - const: qcom,sm6150
++
+       - items:
+           - enum:
+               - sony,pdx213
+

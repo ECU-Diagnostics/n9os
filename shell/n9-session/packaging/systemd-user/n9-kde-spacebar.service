@@ -1,0 +1,15 @@
+[Unit]
+Description=n9: Spacebar background service (KDE-демон на время перехода; запускается так же, как в Plasma)
+# Без PartOf: остановка сессии N9 не гасит spacebar-daemon.
+After=n9-session.target
+# Если тот же демон уже запущен Plasma-автозапуском — не дублировать (пропуск, не ошибка).
+ConditionPathExists=/usr/lib/spacebar-daemon
+StartLimitIntervalSec=0
+
+[Service]
+ExecCondition=/usr/bin/n9-session cond app-org.kde.spacebar.daemon@autostart.service
+ExecStartPre=/usr/bin/n9-session mark on kde-spacebar
+ExecStart=/usr/lib/spacebar-daemon
+ExecStopPost=/usr/bin/n9-session mark off kde-spacebar
+Restart=always
+RestartSec=3

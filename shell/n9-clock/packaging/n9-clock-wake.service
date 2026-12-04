@@ -1,0 +1,31 @@
+# Системный юнит (не user). Программа этот файл не пишет и не вызывает systemctl, setcap, rtcwake.
+# user-юнит n9-session/packaging/systemd-user/n9-clock.service capability не получит,
+# systemd --user AmbientCapabilities не выдаёт, и он НЕ будит из suspend.
+# Этот системный юнит — механизм, который будит, потому что timerfd CLOCK_REALTIME_ALARM
+# создаётся уже с capability в permitted.
+#
+# Запасной механизм на уже существующий user-юнит (программа setcap не вызывает):
+#   setcap cap_wake_alarm+ep /usr/bin/n9-clock
+# Обновление пакета снимает setcap, если в PKGBUILD нет install-хука.
+# Хук в PKGBUILD отсюда не пишется. Строка хука для интегратора:
+#   setcap cap_wake_alarm+ep "$pkgdir/usr/bin/n9-clock"
+#
+# user timer НЕ будит из suspend (недостаточен). rtcwake -m no -t <unix> — только root.
+# Программа их не вызывает.
+
+[Unit]
+Description=n9-clock демон с CAP_WAKE_ALARM (будит из suspend)
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=user
+ExecStart=/usr/bin/n9-clock --daemon
+Restart=on-failure
+RestartSec=2
+AmbientCapabilities=CAP_WAKE_ALARM
+CapabilityBoundingSet=CAP_WAKE_ALARM
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

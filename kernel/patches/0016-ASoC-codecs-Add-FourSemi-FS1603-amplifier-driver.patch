@@ -1,0 +1,669 @@
+From 481e1ed3d8d7f01a244f7494fe42df1ec812d520 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 00:11:09 +0600
+Subject: [PATCH 16/49] ASoC: codecs: Add FourSemi FS1603 amplifier driver
+
+Add a playback-only ASoC component driver for the FourSemi FS1603 mono
+speaker amplifier, as used in the Meizu Note 9 (m1923).
+
+The init sequence, preset (*.preset, v0x0501) format and power/mute
+ordering were derived by reading the disassembly of Meizu's vendor
+audio_fs16xx.ko; register names were cross-checked with the GPL FourSemi
+fs16xx headers. No vendor code was copied.
+
+Deliberately not implemented: speaker calibration and OTP writes (the
+vendor force_calib path writes OTP), and speaker protection.
+Supports 48 kHz S16_LE I2S, SoC as clock master.
+
+Compile-tested only.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ sound/soc/codecs/Kconfig  |  12 +
+ sound/soc/codecs/Makefile |   2 +
+ sound/soc/codecs/fs1603.c | 585 ++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 599 insertions(+)
+ create mode 100644 sound/soc/codecs/fs1603.c
+
+diff --git a/sound/soc/codecs/Kconfig b/sound/soc/codecs/Kconfig
+index ba59dabee..d247a713a 100644
+--- a/sound/soc/codecs/Kconfig
++++ b/sound/soc/codecs/Kconfig
+@@ -128,6 +128,7 @@ config SND_SOC_ALL_CODECS
+ 	imply SND_SOC_ES7134
+ 	imply SND_SOC_ES7241
+ 	imply SND_SOC_FRAMER
++	imply SND_SOC_FS1603
+ 	imply SND_SOC_FS210X
+ 	imply SND_SOC_GTM601
+ 	imply SND_SOC_HDAC_HDMI
+@@ -1355,6 +1356,17 @@ config SND_SOC_FS_AMP_LIB
+ 	select CRC16
+ 	tristate
+ 
++config SND_SOC_FS1603
++	tristate "FourSemi FS1603 mono audio amplifier"
++	depends on I2C
++	select CRC16
++	select REGMAP_I2C
++	help
++	  Enable support for the FourSemi FS1603 mono smart amplifier
++	  (I2C control, I2S audio), as used in the Meizu Note 9.
++	  Playback only with the vendor preset file; speaker calibration
++	  and OTP programming are not supported.
++
+ config SND_SOC_FS210X
+ 	tristate 'FourSemi FS2104/5S digital audio amplifier'
+ 	depends on I2C
+diff --git a/sound/soc/codecs/Makefile b/sound/soc/codecs/Makefile
+index 3826f9e4f..b9a44b55f 100644
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -144,6 +144,7 @@ snd-soc-es9039q2m-y := es9039q2m.o
+ snd-soc-es9356-y := es9356.o
+ snd-soc-framer-y := framer-codec.o
+ snd-soc-fs-amp-lib-y := fs-amp-lib.o
++snd-soc-fs1603-y := fs1603.o
+ snd-soc-fs210x-y := fs210x.o
+ snd-soc-gtm601-y := gtm601.o
+ snd-soc-hdac-hdmi-y := hdac_hdmi.o
+@@ -592,6 +593,7 @@ obj-$(CONFIG_SND_SOC_ES9039Q2M)	+= snd-soc-es9039q2m.o
+ obj-$(CONFIG_SND_SOC_ES9356)    += snd-soc-es9356.o
+ obj-$(CONFIG_SND_SOC_FRAMER)	+= snd-soc-framer.o
+ obj-$(CONFIG_SND_SOC_FS_AMP_LIB)+= snd-soc-fs-amp-lib.o
++obj-$(CONFIG_SND_SOC_FS1603)	+= snd-soc-fs1603.o
+ obj-$(CONFIG_SND_SOC_FS210X)	+= snd-soc-fs210x.o
+ obj-$(CONFIG_SND_SOC_GTM601)    += snd-soc-gtm601.o
+ obj-$(CONFIG_SND_SOC_HDAC_HDMI) += snd-soc-hdac-hdmi.o
+diff --git a/sound/soc/codecs/fs1603.c b/sound/soc/codecs/fs1603.c
+new file mode 100644
+index 000000000..2488bae8c
+--- /dev/null
++++ b/sound/soc/codecs/fs1603.c
+@@ -0,0 +1,585 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FourSemi FS1603 mono smart audio amplifier (playback-only driver)
++ *
++ * Provenance: the register sequences in this file were derived by
++ * disassembling the vendor kernel module audio_fs16xx.ko shipped with
++ * the Meizu Note 9 (m1923) Android 10 firmware, and register names were
++ * cross-checked against FourSemi's FS16xx headers found in published
++ * vendor kernel trees. No vendor source code is copied.
++ *
++ * Deliberately NOT implemented (and blocked at the regmap level):
++ * speaker calibration and any OTP (one-time-programmable) access.
++ * The vendor driver can burn the calibration result into OTP; doing so
++ * by mistake is irreversible, so the OTP command/data and OTP page
++ * registers are not writeable through this driver.
++ *
++ * There is no temperature/excursion protection either: the vendor code
++ * only enables it after a valid calibration. Keep the volume sane.
++ */
++
++#include <linux/crc16.h>
++#include <linux/delay.h>
++#include <linux/firmware.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/unaligned.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#define FS1603_STATUS		0x00
++#define  FS1603_STATUS_PLLS	BIT(1)
++#define FS1603_ID		0x03
++#define FS1603_I2SCTRL		0x04
++#define FS1603_AUDIOCTRL	0x06
++#define FS1603_TEMPSEL		0x08
++#define FS1603_SYSCTRL		0x09
++#define  FS1603_SYSCTRL_PWDN	BIT(0)
++#define  FS1603_SYSCTRL_I2CR	BIT(1)
++#define  FS1603_SYSCTRL_AMPE	BIT(3)
++#define FS1603_SPKSET		0x0a
++#define FS1603_ACCKEY		0x0b
++#define  FS1603_ACCKEY_DSP	0xca91
++#define FS1603_SPKCOEF(n)	(0x70 + (n))	/* 0x70..0x79 */
++#define FS1603_SPKMEN		0x7e
++#define FS1603_SPKMPAR		0x7f
++#define FS1603_DACEQWL		0x82
++#define FS1603_DACEQWH		0x83
++#define FS1603_DACEQA		0x86
++#define FS1603_TSCTRL		0x89
++#define FS1603_ADPCTRL0		0x8a
++#define FS1603_ADPCTRL1		0x8b
++#define FS1603_ADPCTRL2		0x8c
++#define FS1603_CHIPINI		0x90
++#define FS1603_OTPCMD		0x98
++#define FS1603_OTPRDATA		0x9b
++#define FS1603_ACSEQWL		0xa2
++#define FS1603_ACSEQWH		0xa3
++#define FS1603_ACSEQA		0xa6
++#define FS1603_ACSCTRL		0xa7
++#define FS1603_ACSDRC		0xa8
++#define FS1603_ACSDRCS		0xa9
++#define FS1603_ACSDRCF		0xaa
++#define FS1603_ANACTRL		0xad
++#define FS1603_DIGSTAT		0xbd
++#define FS1603_BSTCTRL		0xc0
++#define  FS1603_BSTCTRL_SSEND	BIT(15)
++#define FS1603_PLLCTRL1		0xc1
++#define FS1603_PLLCTRL2		0xc2
++#define FS1603_PLLCTRL3		0xc3
++#define FS1603_PLLCTRL4		0xc4
++#define  FS1603_PLLCTRL4_OSCEN	BIT(1)
++#define FS1603_ADPBST		0xcf
++#define FS1603_OTPPG_FIRST	0xe0
++#define FS1603_OTPPG_LAST	0xe8
++
++/* preset file layout (version 0x0501), all fields little endian */
++#define FS1603_FW_VERSION	0x0501
++#define FS1603_FW_HDR_LEN	570
++#define FS1603_FW_DATALEN_OFF	42
++#define FS1603_FW_CRC_OFF	44
++#define FS1603_FW_CRC_START	46
++#define FS1603_FW_ACSEQ_OFF	122
++#define FS1603_FW_ACSEQ_NUM	112
++#define FS1603_FW_DEFAULT	"fs1603_mono.preset"
++
++/* per-preset register words, two presets each: header offset -> reg */
++struct fs1603_preset_reg {
++	u16 off;
++	u8 reg;
++};
++
++static const struct fs1603_preset_reg fs1603_preset_regs[] = {
++	{ 62, FS1603_ACSCTRL },
++	{ 66, FS1603_ACSDRC },
++	{ 70, FS1603_ACSDRCS },
++	{ 74, FS1603_ACSDRCF },
++	{ 78, FS1603_ANACTRL },
++	{ 82, FS1603_ADPCTRL0 },
++	{ 86, FS1603_ADPCTRL1 },
++	{ 90, FS1603_ADPCTRL2 },
++	{ 54, FS1603_ADPBST },
++	{ 58, FS1603_BSTCTRL },
++};
++
++static const struct reg_sequence fs1603_init_seq[] = {
++	{ FS1603_PLLCTRL4, 0x000a, 5000 },
++	{ FS1603_AUDIOCTRL, 0xff00 },	/* volume 0 dB */
++	{ FS1603_PLLCTRL1, 0x0260 },	/* PLL for BCLK = 32 * 48 kHz */
++	{ FS1603_PLLCTRL2, 0x0540 },
++	{ FS1603_PLLCTRL3, 0x0006 },
++	{ FS1603_I2SCTRL, 0x881b },	/* 48 kHz, I2S, (L+R)/2 mono */
++	{ FS1603_BSTCTRL, 0x5b80 },
++	{ FS1603_PLLCTRL4, 0x000f },
++	{ 0xae, 0x0210 },
++	{ 0xb9, 0xffff },
++	{ FS1603_SYSCTRL, 0x0009 },
++	{ 0xcd, 0x2004 },
++	{ 0xa1, 0x1c92 },
++};
++
++struct fs1603_priv {
++	struct device *dev;
++	struct regmap *regmap;
++	struct mutex lock;	/* serialises multi-register sequences */
++	const struct firmware *fw;
++	const char *fw_name;
++	unsigned int preset;
++	bool fw_loaded;
++};
++
++static bool fs1603_writeable_reg(struct device *dev, unsigned int reg)
++{
++	if (reg >= FS1603_OTPCMD && reg <= FS1603_OTPRDATA)
++		return false;
++	if (reg >= FS1603_OTPPG_FIRST && reg <= FS1603_OTPPG_LAST)
++		return false;
++	return true;
++}
++
++static const struct regmap_config fs1603_regmap = {
++	.reg_bits = 8,
++	.val_bits = 16,
++	.val_format_endian = REGMAP_ENDIAN_BIG,
++	.max_register = 0xff,
++	.writeable_reg = fs1603_writeable_reg,
++	.cache_type = REGCACHE_NONE,
++};
++
++static u16 fs1603_fw_u16(const struct firmware *fw, unsigned int off)
++{
++	return get_unaligned_le16(fw->data + off);
++}
++
++static int fs1603_wait_dsp_off(struct fs1603_priv *fs, unsigned int ms)
++{
++	unsigned int val;
++
++	return regmap_read_poll_timeout(fs->regmap, FS1603_DIGSTAT, val,
++					!(val & BIT(1)), 1000, ms * 1000);
++}
++
++static int fs1603_fw_validate(struct fs1603_priv *fs, const struct firmware *fw)
++{
++	unsigned int data_len, i;
++	u16 crc = 0;
++	u8 buf[4];
++
++	if (fw->size < FS1603_FW_HDR_LEN)
++		return -EINVAL;
++	if (fs1603_fw_u16(fw, 0) != FS1603_FW_VERSION) {
++		dev_err(fs->dev, "unsupported preset version %#x\n",
++			fs1603_fw_u16(fw, 0));
++		return -EINVAL;
++	}
++	data_len = fs1603_fw_u16(fw, FS1603_FW_DATALEN_OFF);
++	if (!data_len || data_len & 1 ||
++	    fw->size < FS1603_FW_HDR_LEN + data_len * 2)
++		return -EINVAL;
++
++	/*
++	 * CRC16 (poly 0xa001, init 0) over: header words 46..121, then the
++	 * 112 ACS EQ entries as two u16 each (low 16 bits, then bits 16..23),
++	 * then the coefficient data.
++	 */
++	crc = crc16(crc, fw->data + FS1603_FW_CRC_START,
++		    FS1603_FW_ACSEQ_OFF - FS1603_FW_CRC_START);
++	for (i = 0; i < FS1603_FW_ACSEQ_NUM; i++) {
++		const u8 *e = fw->data + FS1603_FW_ACSEQ_OFF + i * 4;
++
++		buf[0] = e[0];
++		buf[1] = e[1];
++		buf[2] = e[2];
++		buf[3] = 0;
++		crc = crc16(crc, buf, 4);
++	}
++	crc = crc16(crc, fw->data + FS1603_FW_HDR_LEN, data_len * 2);
++
++	if (crc != fs1603_fw_u16(fw, FS1603_FW_CRC_OFF)) {
++		dev_err(fs->dev, "preset CRC mismatch (%#06x != %#06x)\n", crc,
++			fs1603_fw_u16(fw, FS1603_FW_CRC_OFF));
++		return -EINVAL;
++	}
++	return 0;
++}
++
++/* load the speaker model and EQ tables into the DSP; caller holds lock */
++static int fs1603_load_tables(struct fs1603_priv *fs)
++{
++	const struct firmware *fw = fs->fw;
++	unsigned int sysctrl, data_len, i;
++	int ret;
++
++	ret = regmap_read(fs->regmap, FS1603_SYSCTRL, &sysctrl);
++	if (ret)
++		return ret;
++	regmap_write(fs->regmap, FS1603_SYSCTRL, sysctrl & ~FS1603_SYSCTRL_AMPE);
++	regmap_write(fs->regmap, FS1603_SPKSET, fs1603_fw_u16(fw, 52));
++	regmap_write(fs->regmap, FS1603_TEMPSEL, fs1603_fw_u16(fw, 48) << 1);
++	regmap_write(fs->regmap, FS1603_ACCKEY, FS1603_ACCKEY_DSP);
++
++	if (fs1603_wait_dsp_off(fs, 100))
++		dev_warn(fs->dev, "DSP did not stop\n");
++
++	for (i = 0; i < 10; i++)
++		regmap_write(fs->regmap, FS1603_SPKCOEF(i),
++			     fs1603_fw_u16(fw, 98 + i * 2));
++	regmap_write(fs->regmap, FS1603_SPKMEN, fs1603_fw_u16(fw, 118));
++	regmap_write(fs->regmap, FS1603_SPKMPAR, fs1603_fw_u16(fw, 120));
++
++	regmap_write(fs->regmap, FS1603_ACSEQA, 0);
++	for (i = 0; i < FS1603_FW_ACSEQ_NUM; i++) {
++		const u8 *e = fw->data + FS1603_FW_ACSEQ_OFF + i * 4;
++
++		regmap_write(fs->regmap, FS1603_ACSEQWL, get_unaligned_le16(e));
++		regmap_write(fs->regmap, FS1603_ACSEQWH, e[2]);
++	}
++
++	data_len = fs1603_fw_u16(fw, FS1603_FW_DATALEN_OFF);
++	regmap_write(fs->regmap, FS1603_DACEQA, 0);
++	for (i = 0; i < data_len; i += 2) {
++		const u8 *d = fw->data + FS1603_FW_HDR_LEN + i * 2;
++
++		regmap_write(fs->regmap, FS1603_DACEQWL, get_unaligned_le16(d));
++		ret = regmap_write(fs->regmap, FS1603_DACEQWH,
++				   get_unaligned_le16(d + 2));
++		if (ret)
++			break;
++	}
++
++	regmap_write(fs->regmap, FS1603_ACCKEY, 0);
++	regmap_write(fs->regmap, FS1603_SYSCTRL, sysctrl);
++	regmap_write(fs->regmap, FS1603_PLLCTRL4, 0);
++	return ret;
++}
++
++/* select scene preset 0 or 1; caller holds lock */
++static int fs1603_apply_preset(struct fs1603_priv *fs, unsigned int p)
++{
++	unsigned int sysctrl, pll4, i;
++	int ret;
++
++	ret = regmap_read(fs->regmap, FS1603_SYSCTRL, &sysctrl);
++	if (ret)
++		return ret;
++	regmap_read(fs->regmap, FS1603_PLLCTRL4, &pll4);
++	regmap_write(fs->regmap, FS1603_SYSCTRL, sysctrl & ~FS1603_SYSCTRL_AMPE);
++	if (fs1603_wait_dsp_off(fs, 50))
++		dev_warn(fs->dev, "DSP did not stop\n");
++	regmap_write(fs->regmap, FS1603_PLLCTRL4, pll4 | FS1603_PLLCTRL4_OSCEN);
++
++	for (i = 0; i < ARRAY_SIZE(fs1603_preset_regs); i++)
++		regmap_write(fs->regmap, fs1603_preset_regs[i].reg,
++			     fs1603_fw_u16(fs->fw,
++					   fs1603_preset_regs[i].off + 2 * p));
++	regmap_write(fs->regmap, FS1603_TSCTRL, p ? 0x9890 : 0x9880);
++
++	regmap_write(fs->regmap, FS1603_PLLCTRL4, pll4);
++	return regmap_write(fs->regmap, FS1603_SYSCTRL, sysctrl);
++}
++
++static int fs1603_hw_init(struct fs1603_priv *fs)
++{
++	unsigned int val = 0, id;
++	int i, ret;
++
++	for (i = 0; i < 16; i++) {
++		regmap_write(fs->regmap, FS1603_SYSCTRL, FS1603_SYSCTRL_I2CR);
++		regmap_write(fs->regmap, FS1603_SYSCTRL, FS1603_SYSCTRL_PWDN);
++		usleep_range(3000, 3500);
++		ret = regmap_read(fs->regmap, FS1603_CHIPINI, &val);
++		if (!ret && (val == 0x0003 || val == 0x0300))
++			break;
++	}
++	if (i == 16) {
++		dev_err(fs->dev, "chip init timeout (CHIPINI=%#x)\n", val);
++		return -ETIMEDOUT;
++	}
++
++	ret = regmap_read(fs->regmap, FS1603_ID, &id);
++	if (ret)
++		return ret;
++	dev_info(fs->dev, "FS16xx ID %#06x\n", id);
++
++	return regmap_multi_reg_write(fs->regmap, fs1603_init_seq,
++				      ARRAY_SIZE(fs1603_init_seq));
++}
++
++static int fs1603_component_probe(struct snd_soc_component *component)
++{
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	ret = request_firmware(&fs->fw, fs->fw_name, fs->dev);
++	if (ret) {
++		dev_err(fs->dev, "failed to load %s: %d\n", fs->fw_name, ret);
++		return ret;
++	}
++	ret = fs1603_fw_validate(fs, fs->fw);
++	if (ret)
++		goto err_fw;
++
++	mutex_lock(&fs->lock);
++	ret = fs1603_hw_init(fs);
++	if (!ret)
++		ret = fs1603_load_tables(fs);
++	if (!ret)
++		ret = fs1603_apply_preset(fs, fs->preset);
++	/* stay powered down until a stream starts */
++	if (!ret)
++		ret = regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++					 FS1603_SYSCTRL_PWDN | FS1603_SYSCTRL_AMPE,
++					 FS1603_SYSCTRL_PWDN);
++	mutex_unlock(&fs->lock);
++	if (ret)
++		goto err_fw;
++
++	fs->fw_loaded = true;
++	return 0;
++
++err_fw:
++	release_firmware(fs->fw);
++	fs->fw = NULL;
++	return ret;
++}
++
++static void fs1603_component_remove(struct snd_soc_component *component)
++{
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(component);
++
++	regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++			   FS1603_SYSCTRL_PWDN | FS1603_SYSCTRL_AMPE,
++			   FS1603_SYSCTRL_PWDN);
++	release_firmware(fs->fw);
++	fs->fw = NULL;
++	fs->fw_loaded = false;
++}
++
++static const char * const fs1603_preset_texts[] = { "Preset 0", "Preset 1" };
++static SOC_ENUM_SINGLE_EXT_DECL(fs1603_preset_enum, fs1603_preset_texts);
++
++static int fs1603_preset_get(struct snd_kcontrol *kc,
++			     struct snd_ctl_elem_value *uc)
++{
++	struct snd_soc_component *c = snd_kcontrol_chip(kc);
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(c);
++
++	uc->value.enumerated.item[0] = fs->preset;
++	return 0;
++}
++
++static int fs1603_preset_put(struct snd_kcontrol *kc,
++			     struct snd_ctl_elem_value *uc)
++{
++	struct snd_soc_component *c = snd_kcontrol_chip(kc);
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(c);
++	unsigned int p = uc->value.enumerated.item[0];
++	int ret;
++
++	if (p > 1)
++		return -EINVAL;
++	if (p == fs->preset)
++		return 0;
++
++	mutex_lock(&fs->lock);
++	ret = fs1603_apply_preset(fs, p);
++	if (!ret)
++		fs->preset = p;
++	mutex_unlock(&fs->lock);
++
++	return ret ? ret : 1;
++}
++
++static const struct snd_kcontrol_new fs1603_controls[] = {
++	/* raw value, 0xff = 0 dB (vendor default); step size not verified */
++	SOC_SINGLE("Amp Digital Volume", FS1603_AUDIOCTRL, 8, 0xff, 0),
++	SOC_ENUM_EXT("Amp Preset", fs1603_preset_enum,
++		     fs1603_preset_get, fs1603_preset_put),
++};
++
++static const struct snd_soc_dapm_widget fs1603_widgets[] = {
++	SND_SOC_DAPM_OUTPUT("SPK"),
++};
++
++static const struct snd_soc_dapm_route fs1603_routes[] = {
++	{ "SPK", NULL, "Playback" },
++};
++
++static const struct snd_soc_component_driver fs1603_component = {
++	.probe = fs1603_component_probe,
++	.remove = fs1603_component_remove,
++	.controls = fs1603_controls,
++	.num_controls = ARRAY_SIZE(fs1603_controls),
++	.dapm_widgets = fs1603_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(fs1603_widgets),
++	.dapm_routes = fs1603_routes,
++	.num_dapm_routes = ARRAY_SIZE(fs1603_routes),
++	.endianness = 1,
++};
++
++static int fs1603_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
++{
++	if ((fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) != SND_SOC_DAIFMT_CBC_CFC)
++		return -EINVAL;
++	if ((fmt & SND_SOC_DAIFMT_FORMAT_MASK) != SND_SOC_DAIFMT_I2S)
++		return -EINVAL;
++	if ((fmt & SND_SOC_DAIFMT_INV_MASK) != SND_SOC_DAIFMT_NB_NF)
++		return -EINVAL;
++	return 0;
++}
++
++static int fs1603_hw_params(struct snd_pcm_substream *substream,
++			    struct snd_pcm_hw_params *params,
++			    struct snd_soc_dai *dai)
++{
++	/* the PLL setup in fs1603_init_seq assumes BCLK = 32 * 48 kHz */
++	if (params_rate(params) != 48000 || params_width(params) != 16)
++		return -EINVAL;
++	return 0;
++}
++
++static int fs1603_startup(struct snd_pcm_substream *substream,
++			  struct snd_soc_dai *dai)
++{
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(dai->component);
++	int ret;
++
++	if (!fs->fw_loaded)
++		return -ENODEV;
++
++	mutex_lock(&fs->lock);
++	ret = regmap_write(fs->regmap, FS1603_PLLCTRL4, 0x000f);
++	if (!ret)
++		ret = regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++					 FS1603_SYSCTRL_PWDN, 0);
++	mutex_unlock(&fs->lock);
++	return ret;
++}
++
++static void fs1603_shutdown(struct snd_pcm_substream *substream,
++			    struct snd_soc_dai *dai)
++{
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(dai->component);
++	unsigned int val;
++
++	mutex_lock(&fs->lock);
++	regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++			   FS1603_SYSCTRL_PWDN | FS1603_SYSCTRL_AMPE,
++			   FS1603_SYSCTRL_PWDN);
++	regmap_read_poll_timeout(fs->regmap, FS1603_DIGSTAT, val,
++				 !(val & 0x3), 1000, 50000);
++	regmap_write(fs->regmap, FS1603_PLLCTRL4, 0);
++	mutex_unlock(&fs->lock);
++}
++
++static int fs1603_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
++{
++	struct fs1603_priv *fs = snd_soc_component_get_drvdata(dai->component);
++	unsigned int val;
++	int ret = 0;
++
++	mutex_lock(&fs->lock);
++	if (mute) {
++		ret = regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++					 FS1603_SYSCTRL_AMPE, 0);
++		goto out;
++	}
++
++	/* BCLK must be running: the q6afe MI2S port is started in prepare */
++	ret = regmap_read_poll_timeout(fs->regmap, FS1603_STATUS, val,
++				       val & FS1603_STATUS_PLLS, 2000, 500000);
++	if (ret) {
++		dev_warn(fs->dev, "PLL not locked, amplifier left off\n");
++		goto out;
++	}
++	if (regmap_read_poll_timeout(fs->regmap, FS1603_BSTCTRL, val,
++				     val & FS1603_BSTCTRL_SSEND, 1000, 10000))
++		dev_dbg(fs->dev, "boost soft-start not finished\n");
++
++	ret = regmap_update_bits(fs->regmap, FS1603_SYSCTRL,
++				 FS1603_SYSCTRL_AMPE, FS1603_SYSCTRL_AMPE);
++out:
++	mutex_unlock(&fs->lock);
++	return ret;
++}
++
++static const struct snd_soc_dai_ops fs1603_dai_ops = {
++	.startup = fs1603_startup,
++	.shutdown = fs1603_shutdown,
++	.set_fmt = fs1603_set_fmt,
++	.hw_params = fs1603_hw_params,
++	.mute_stream = fs1603_mute_stream,
++	.no_capture_mute = 1,
++};
++
++static struct snd_soc_dai_driver fs1603_dai = {
++	.name = "fs1603-aif",
++	.playback = {
++		.stream_name = "Playback",
++		.channels_min = 1,
++		.channels_max = 2,
++		.rates = SNDRV_PCM_RATE_48000,
++		.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	},
++	.ops = &fs1603_dai_ops,
++};
++
++static int fs1603_i2c_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct fs1603_priv *fs;
++	unsigned int id;
++	int ret;
++
++	fs = devm_kzalloc(dev, sizeof(*fs), GFP_KERNEL);
++	if (!fs)
++		return -ENOMEM;
++
++	fs->dev = dev;
++	mutex_init(&fs->lock);
++	fs->fw_name = FS1603_FW_DEFAULT;
++	device_property_read_string(dev, "firmware-name", &fs->fw_name);
++
++	fs->regmap = devm_regmap_init_i2c(client, &fs1603_regmap);
++	if (IS_ERR(fs->regmap))
++		return dev_err_probe(dev, PTR_ERR(fs->regmap), "regmap init\n");
++
++	ret = regmap_read(fs->regmap, FS1603_ID, &id);
++	if (ret)
++		return dev_err_probe(dev, ret, "no response on I2C\n");
++
++	i2c_set_clientdata(client, fs);
++
++	return devm_snd_soc_register_component(dev, &fs1603_component,
++					       &fs1603_dai, 1);
++}
++
++static const struct of_device_id fs1603_of_match[] = {
++	{ .compatible = "foursemi,fs1603" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fs1603_of_match);
++
++static const struct i2c_device_id fs1603_i2c_id[] = {
++	{ "fs1603" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, fs1603_i2c_id);
++
++static struct i2c_driver fs1603_i2c_driver = {
++	.driver = {
++		.name = "fs1603",
++		.of_match_table = fs1603_of_match,
++	},
++	.probe = fs1603_i2c_probe,
++	.id_table = fs1603_i2c_id,
++};
++module_i2c_driver(fs1603_i2c_driver);
++
++MODULE_DESCRIPTION("FourSemi FS1603 audio amplifier driver");
++MODULE_LICENSE("GPL");
++MODULE_FIRMWARE(FS1603_FW_DEFAULT);
+

@@ -1,0 +1,41 @@
+From 84a3d8eba98cab1ed942bc0fe4eb738153434083 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 00:59:13 +0600
+Subject: [PATCH 17/49] ASoC: qcom: sm8250: Add Meizu Note 9 (m1923) sound card
+
+The SM6150 based Meizu Note 9 uses an APR ADSP with LPASS Bolero
+macros, a WCD9375 codec and an I2S speaker amplifier on SEC_MI2S,
+which the sm8250 machine driver already handles. Add a compatible
+with driver name "sm6150" for UCM.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ Documentation/devicetree/bindings/sound/qcom,sm8250.yaml | 1 +
+ sound/soc/qcom/sm8250.c                                  | 1 +
+ 2 files changed, 2 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index e2e3fc99e..bff9b3145 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -36,6 +36,7 @@ properties:
+           - ayaneo,pocket-s2-sndcard
+           - fairphone,fp4-sndcard
+           - fairphone,fp5-sndcard
++          - meizu,m1923-sndcard
+           - motorola,dubai-sndcard
+           - qcom,apq8096-sndcard
+           - qcom,glymur-sndcard
+diff --git a/sound/soc/qcom/sm8250.c b/sound/soc/qcom/sm8250.c
+index 5866f1f34..6b5702471 100644
+--- a/sound/soc/qcom/sm8250.c
++++ b/sound/soc/qcom/sm8250.c
+@@ -215,6 +215,7 @@ static int sm8250_platform_probe(struct platform_device *pdev)
+ static const struct of_device_id snd_sm8250_dt_match[] = {
+ 	{ .compatible = "fairphone,fp4-sndcard", .data = "sm7225" },
+ 	{ .compatible = "fairphone,fp5-sndcard", .data = "qcm6490" },
++	{ .compatible = "meizu,m1923-sndcard", .data = "sm6150" },
+ 	{ .compatible = "motorola,dubai-sndcard", .data = "sm7325" },
+ 	{ .compatible = "qcom,qrb2210-sndcard", .data = "qcm2290" },
+ 	{ .compatible = "qcom,qrb4210-rb2-sndcard", .data = "sm4250" },
+

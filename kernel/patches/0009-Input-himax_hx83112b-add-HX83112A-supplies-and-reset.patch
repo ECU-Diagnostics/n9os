@@ -1,0 +1,171 @@
+From 95353cc601530188ccb2d7e6b3c8975757c28280 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:42:14 +0600
+Subject: [PATCH 09/49] Input: himax_hx83112b: add HX83112A, supplies and reset
+ on resume
+
+Add the Himax HX83112A TDDI (Meizu Note 9, SM6150) which uses the same
+event format as HX83112B. Add optional vdd/avdd regulators and an optional
+hardware reset on resume for TDDI chips whose reset is not kept by the panel.
+Document the compatible and supplies in trivial-touch.yaml.
+
+Downstream reference: Himax hxchipset driver (GPL-2.0) in Meizu/CAF 4.14 kernel.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../input/touchscreen/trivial-touch.yaml      |  8 ++++
+ drivers/input/touchscreen/Kconfig             |  5 ++-
+ drivers/input/touchscreen/himax_hx83112b.c    | 43 +++++++++++++++++++
+ 3 files changed, 54 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/input/touchscreen/trivial-touch.yaml b/Documentation/devicetree/bindings/input/touchscreen/trivial-touch.yaml
+index 6316a8d32..2292ba75d 100644
+--- a/Documentation/devicetree/bindings/input/touchscreen/trivial-touch.yaml
++++ b/Documentation/devicetree/bindings/input/touchscreen/trivial-touch.yaml
+@@ -18,6 +18,8 @@ properties:
+       - azoteq,iqs525
+       # Himax hx83100a touchscreen controller
+       - himax,hx83100a
++      # Himax hx83112a touchscreen controller
++      - himax,hx83112a
+       # Himax hx83112b touchscreen controller
+       - himax,hx83112b
+       # Hynitron cstxxx series touchscreen controller
+@@ -51,6 +53,12 @@ properties:
+   reset-gpios:
+     maxItems: 1
+ 
++  vdd-supply:
++    description: Digital supply (used by some controllers, e.g. Himax)
++
++  avdd-supply:
++    description: Analog supply (used by some controllers, e.g. Himax)
++
+   wakeup-source: true
+ 
+ required:
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 9b9ae8ac3..50312b0b1 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -1403,11 +1403,12 @@ config TOUCHSCREEN_ZINITIX
+ 	  module will be called zinitix.
+ 
+ config TOUCHSCREEN_HIMAX_HX83112B
+-	tristate "Himax hx83112b touchscreen driver"
++	tristate "Himax hx83112a/hx83112b touchscreen driver"
+ 	depends on I2C
+ 	select REGMAP_I2C
+ 	help
+-	  Say Y here to enable support for Himax hx83112b touchscreens.
++	  Say Y here to enable support for Himax hx83100a, hx83112a and
++	  hx83112b touchscreens.
+ 
+ 	  If unsure, say N.
+ 
+diff --git a/drivers/input/touchscreen/himax_hx83112b.c b/drivers/input/touchscreen/himax_hx83112b.c
+index 0aa67dfac..c96588493 100644
+--- a/drivers/input/touchscreen/himax_hx83112b.c
++++ b/drivers/input/touchscreen/himax_hx83112b.c
+@@ -22,6 +22,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
+ 
+ #define HIMAX_MAX_POINTS		10
+ 
+@@ -61,6 +62,7 @@ static_assert(sizeof(struct himax_event) == 56);
+ struct himax_ts_data;
+ struct himax_chip {
+ 	u32 id;
++	bool reset_on_resume;
+ 	int (*check_id)(struct himax_ts_data *ts);
+ 	int (*read_events)(struct himax_ts_data *ts, struct himax_event *event,
+ 			   size_t length);
+@@ -69,6 +71,7 @@ struct himax_chip {
+ struct himax_ts_data {
+ 	const struct himax_chip *chip;
+ 	struct gpio_desc *gpiod_rst;
++	struct regulator_bulk_data supplies[2];
+ 	struct input_dev *input_dev;
+ 	struct i2c_client *client;
+ 	struct regmap *regmap;
+@@ -323,6 +326,13 @@ static irqreturn_t himax_irq_handler(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++static void himax_disable_supplies(void *data)
++{
++	struct himax_ts_data *ts = data;
++
++	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
++}
++
+ static int himax_probe(struct i2c_client *client)
+ {
+ 	int error;
+@@ -349,6 +359,23 @@ static int himax_probe(struct i2c_client *client)
+ 		return error;
+ 	}
+ 
++	ts->supplies[0].supply = "vdd";
++	ts->supplies[1].supply = "avdd";
++	error = devm_regulator_bulk_get(dev, ARRAY_SIZE(ts->supplies),
++					ts->supplies);
++	if (error)
++		return dev_err_probe(dev, error, "Failed to get supplies\n");
++
++	error = regulator_bulk_enable(ARRAY_SIZE(ts->supplies), ts->supplies);
++	if (error) {
++		dev_err(dev, "Failed to enable supplies: %d\n", error);
++		return error;
++	}
++
++	error = devm_add_action_or_reset(dev, himax_disable_supplies, ts);
++	if (error)
++		return error;
++
+ 	ts->gpiod_rst = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
+ 	error = PTR_ERR_OR_ZERO(ts->gpiod_rst);
+ 	if (error) {
+@@ -389,6 +416,13 @@ static int himax_resume(struct device *dev)
+ {
+ 	struct himax_ts_data *ts = dev_get_drvdata(dev);
+ 
++	/*
++	 * Touch/display combined controllers (TDDI) can be reset by the
++	 * display panel power sequence, so give them a fresh reset.
++	 */
++	if (ts->chip->reset_on_resume)
++		himax_reset(ts);
++
+ 	enable_irq(ts->client->irq);
+ 	return 0;
+ }
+@@ -405,8 +439,16 @@ static const struct himax_chip hx83112b_chip = {
+ 	.read_events = himax_read_events,
+ };
+ 
++static const struct himax_chip hx83112a_chip = {
++	.id = 0x83112a,
++	.check_id = himax_check_product_id,
++	.read_events = himax_read_events,
++	.reset_on_resume = true,
++};
++
+ static const struct i2c_device_id himax_ts_id[] = {
+ 	{ .name = "hx83100a", .driver_data = (kernel_ulong_t)&hx83100a_chip },
++	{ .name = "hx83112a", .driver_data = (kernel_ulong_t)&hx83112a_chip },
+ 	{ .name = "hx83112b", .driver_data = (kernel_ulong_t)&hx83112b_chip },
+ 	{ /* sentinel */ }
+ };
+@@ -415,6 +457,7 @@ MODULE_DEVICE_TABLE(i2c, himax_ts_id);
+ #ifdef CONFIG_OF
+ static const struct of_device_id himax_of_match[] = {
+ 	{ .compatible = "himax,hx83100a", .data = &hx83100a_chip },
++	{ .compatible = "himax,hx83112a", .data = &hx83112a_chip },
+ 	{ .compatible = "himax,hx83112b", .data = &hx83112b_chip },
+ 	{ /* sentinel */ }
+ };
+

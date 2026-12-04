@@ -1,0 +1,10 @@
+[Unit]
+Description=N9OS: пользовательская сессия (оболочка и службы)
+Documentation=file:///usr/share/doc/n9os/DEPLOY.md
+# Цель стартует/останавливается только программой n9-session (после появления сокета композитора).
+RefuseManualStart=no
+Wants=n9-notifyd.service n9-powerd.service n9-lock.service n9-shell.service n9-keyboard.service n9-polkit.service n9-clock.service
+# Аудио и телефония НЕ принадлежат сессии: только заказываем, не привязываем (Wants, без PartOf/Conflicts).
+# Остановка цели их не трогает.
+Wants=pipewire.service wireplumber.service n9-callaudiod.service
+After=pipewire.service wireplumber.service n9-callaudiod.service

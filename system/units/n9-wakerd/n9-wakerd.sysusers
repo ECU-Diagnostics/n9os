@@ -1,0 +1,2 @@
+# /usr/lib/sysusers.d/n9-wakerd.conf
+u n9-wake - "n9 wake-alarm helper" /nonexistent /usr/bin/nologin

@@ -1,0 +1,11 @@
+[package]
+name = "n9-anim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.19", default-features = false }
+wayland-client = "0.31"
+libc = "0.2"

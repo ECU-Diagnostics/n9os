@@ -1,0 +1,30 @@
+[package]
+name = "n9-gpu"
+version = "0.1.0"
+edition = "2021"
+description = "GPU-рисование N9OS: батчинг команд и убер-шейдер на GLES 3.0 через glow"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+glow = "0.16"
+libloading = "0.8"          # P: динамическая загрузка libEGL/libGLESv2/libwayland-egl
+png = "0.17"                # P: N9_DUMP из GPU-пути
+ttf-parser = "0.25"         # T: растеризация глифов атласа
+resvg = { version = "0.45", default-features = false }  # T: иконки приложений (svg)
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }  # T
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-server = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+fontdue = "0.9"             # T: тест сверки с CPU-растеризатором n9-gfx
+khronos-egl = { version = "6", features = ["dynamic"] }
+libloading = "0.8"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1

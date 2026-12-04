@@ -1,0 +1,45 @@
+From 6a744dad86521a821627e7c3da00039be97cbdb6 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:52:00 +0600
+Subject: [PATCH 42/49] arm64: dts: qcom: sm6150-meizu-m1923: free camera, BT,
+ charger and amp TLMM pins
+
+Free the pins the stock msm-4.14 Linux drives itself (so they cannot be
+TZ/XPU protected) and that camera, BT and charger need: 10-15, 18, 19,
+28-30, 32-35, 37, 38, 45-47. gpio0 read on hardware resets the phone, so
+the SE2 group 0-3 stays reserved.
+
+---
+ .../boot/dts/qcom/sm6150-meizu-m1923-common.dtsi | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+index d3ccb8924..155e8098c 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-common.dtsi
+@@ -454,10 +454,22 @@ &sdhc_2 {
+  *   88, 89 touchscreen reset / irq
+  *   90, 91 panel TE / reset
+  *   99     microSD card detect
+- * The remaining ranges get narrowed after on-hardware probing.
++ *
++ * Step 2 (ml-gpio2): additionally free pins the stock Linux drives and that
++ * other subsystems need:
++ *   10-13  BT HCI uart (QUP1 SE3), 14, 15 i2c amp/NFC (QUP1 SE5)
++ *   18, 19 i2c charger (QUP0 SE3)
++ *   28-30  camera MCLK, 32-35 CCI i2c, 37, 38, 45-47 camera reset/LDO/flash
++ * Hardware evidence (/dev/mem read of the pin ctl register): gpio16 and
++ * gpio88 read fine; gpio0 read resets the phone (TZ-noc-err), so QUP0 SE2
++ * (0-3, fingerprint SPI) stays reserved. All other pins are unprobed:
++ * they are reserved either because the stock Linux does not use them or
++ * because nothing needs them yet (6-9, 20-27, 31, 36, 39-44, 48-87,
++ * 92-98, 100-122).
+  */
+ &tlmm {
+-	gpio-reserved-ranges = <0 4>, <6 10>, <18 70>, <92 7>, <100 23>;
++	gpio-reserved-ranges = <0 4>, <6 4>, <20 8>, <31 1>, <36 1>, <39 6>, <48 40>,
++				<92 7>, <100 23>;
+ 
+ 	sdc2_card_det_n: sdc2-card-det-state {
+ 		pins = "gpio99";
+

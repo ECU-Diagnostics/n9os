@@ -1,0 +1,6 @@
+# /usr/share/dbus-1/system-services/org.n9.WakeAlarm1.service
+[D-BUS Service]
+Name=org.n9.WakeAlarm1
+Exec=/bin/false
+User=root
+SystemdService=n9-wakerd.service

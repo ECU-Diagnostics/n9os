@@ -1,0 +1,43 @@
+#!/bin/bash
+# n9-prewarm: прочитать в кэш страниц общие библиотеки Qt/KF6/Kirigami/Mesa/ICU,
+# чтобы первый запуск приложений не ждал диска (аналог preload zygote в Android).
+# Запускается раз после старта сессии, idle-приоритет ввода-вывода. --list: только список.
+shopt -s nullglob globstar
+L=/usr/lib; Q=$L/qt6
+files=(
+  $L/libQt6*.so.6* $L/libKF6*.so.6* $L/libKirigami*.so.6* $L/libPlasma*.so.6*
+  $L/libgallium-*.so $L/libLLVM.so.* $L/libicu*.so.* $L/libEGL*.so* $L/libGLESv2*.so* $L/libgbm.so*
+  $L/libharfbuzz.so* $L/libfreetype.so* $L/libfontconfig.so* $L/libxkbcommon.so* $L/libwayland-*.so*
+  $L/libglib-2.0.so* $L/libgio-2.0.so* $L/libgobject-2.0.so* $L/libcrypto.so.3 $L/libssl.so.3 $L/libstdc++.so.6*
+  $L/libgtk-4.so.1* $L/libadwaita-1.so.0* $L/libvte-2.91-gtk4.so.0* $L/libpango*-1.0.so.0* $L/libcairo*.so.2* $L/libgdk_pixbuf-2.0.so.0* $L/libgraphene-1.0.so.0* $L/libepoxy.so.0* $L/libfribidi.so.0* $L/libpixman-1.so.0*
+  $L/libhunspell*.so* $L/libxml2.so* $L/libpng16.so* $L/libzstd.so* $L/libdbus-1.so*
+  $Q/plugins/{platforms,platformthemes,wayland-*,imageformats,iconengines,kf6/kirigami,styles,tls}/**/*.so
+  $Q/qml/{QtQuick,QtQml,QtCore,Qt/labs,org/kde/kirigami,org/kde/breeze,org/kde/kirigamiaddons,org/kde/coreaddons,org/kde/config,org/kde/i18n}/**/*.so
+  /var/cache/fontconfig/* /usr/share/icons/breeze/icon-theme.cache /usr/share/icons/breeze-dark/icon-theme.cache /usr/share/icons/Adwaita/icon-theme.cache /usr/share/icons/hicolor/icon-theme.cache
+  /usr/share/fonts/noto/NotoSans-{Regular,Medium,Bold,Light}.ttf /usr/share/fonts/noto/NotoColorEmoji.ttf
+)
+# без дублей по символьным ссылкам и без тяжёлого, что не нужно обычным приложениям
+mapfile -t files < <(realpath -e "${files[@]}" 2>/dev/null | grep -vE "WebEngine|Designer|Test|3D|Quick3D|Pdf|Help|UiTools|Sql|ShaderTools|KF6TextEditor|cairo-script|pangoxft" | sort -u)
+if [ "$1" = --list ]; then printf "%s\n" "${files[@]}"; exit 0; fi
+# Защита от нехватки памяти: не греть, если свободно меньше порога (КиБ), и бросить при падении.
+MIN_KB=${N9_PREWARM_MIN_KB:-1048576}
+avail() { awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null; }
+a=$(avail)
+if [ -n "$a" ] && [ "$a" -lt "$MIN_KB" ]; then
+  echo "n9-prewarm: пропуск, MemAvailable ${a} КБ < ${MIN_KB} КБ"
+  exit 0
+fi
+s=$(date +%s%N)
+n=0
+for f in "${files[@]}"; do
+  cat "$f" > /dev/null 2>&1
+  n=$((n+1))
+  if [ $((n % 8)) -eq 0 ]; then
+    a=$(avail)
+    if [ -n "$a" ] && [ "$a" -lt "$MIN_KB" ]; then
+      echo "n9-prewarm: прервано на $n/${#files[@]}: MemAvailable ${a} КБ < ${MIN_KB} КБ"
+      exit 0
+    fi
+  fi
+done
+echo "n9-prewarm: ${#files[@]} файлов, $(du -cLk "${files[@]}" 2>/dev/null | tail -1 | cut -f1) КБ за $(( ($(date +%s%N)-s)/1000000 )) мс"

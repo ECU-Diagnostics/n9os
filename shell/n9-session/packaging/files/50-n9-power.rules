@@ -1,0 +1,16 @@
+// n9-powerd: user-юнит часто вне сессии logind, субъект polkit — any.
+// У inhibit кнопок allow_any=no → AccessDenied, и кнопку забирает logind.
+// Решаем только для пользователя user и только этих action.id.
+// Иной субъект или иное действие — return без значения, решает политика logind.
+polkit.addRule(function(action, subject) {
+    if (subject.user !== "user") {
+        return;
+    }
+    if (action.id === "org.freedesktop.login1.inhibit-delay-sleep" ||
+        action.id === "org.freedesktop.login1.inhibit-handle-power-key" ||
+        action.id === "org.freedesktop.login1.inhibit-handle-suspend-key" ||
+        action.id === "org.freedesktop.login1.inhibit-handle-hibernate-key" ||
+        action.id === "org.freedesktop.login1.inhibit-handle-lid-switch") {
+        return polkit.Result.YES;
+    }
+});

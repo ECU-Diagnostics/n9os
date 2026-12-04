@@ -1,0 +1,114 @@
+From c8a0d10d0e5087a1cb445b8a24edf1087b76f106 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:05:57 +0600
+Subject: [PATCH 10/49] arm64: dts: qcom: sm6150-meizu-m1923: add touchscreen,
+ keys, vibrator
+
+Himax HX83112A TDDI touchscreen on i2c1 (addr 0x48, irq gpio89, reset
+gpio88, vdd L10A, avdd L7C), Volume Up on pm6150l gpio2, Volume Down on
+PON resin, and the pm6150 vibrator. Values from the stock QRD overlay
+(dtbo index 12, himax_ts@48). IRQ type LEVEL_LOW is an assumption (stock
+uses falling edge).
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../dts/qcom/sm6150-meizu-m1923-input.dtsi    | 75 +++++++++++++++++++
+ .../boot/dts/qcom/sm6150-meizu-m1923.dts      |  1 +
+ 2 files changed, 76 insertions(+)
+ create mode 100644 arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
+new file mode 100644
+index 000000000..d5e9f93a6
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-input.dtsi
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: BSD-3-Clause
++/*
++ * Meizu Note 9 (m1923): touchscreen, buttons, vibrator.
++ * By ml-touch / ml-input.
++ * Sources: stock QRD overlay (dtbo index 12). IRQ type is an ASSUMPTION (stock = falling edge).
++ */
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/linux-event-codes.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++
++&i2c1 {
++	status = "okay";
++	clock-frequency = <400000>;
++
++	touchscreen@48 {
++		compatible = "himax,hx83112a";
++		reg = <0x48>;
++		interrupts-extended = <&tlmm 89 IRQ_TYPE_LEVEL_LOW>;
++		reset-gpios = <&tlmm 88 GPIO_ACTIVE_LOW>;
++		vdd-supply = <&vreg_l10a>;	/* pm6150 L10, 1.8 V */
++		avdd-supply = <&vreg_l7c>;	/* pm6150l L7, 3.0-3.3 V (label per ml-power) */
++		pinctrl-names = "default";
++		pinctrl-0 = <&ts_int_reset_default>;
++		touchscreen-size-x = <1080>;
++		touchscreen-size-y = <2244>;
++	};
++};
++
++&tlmm {
++	ts_int_reset_default: ts-int-reset-default-state {
++		pins = "gpio88", "gpio89";
++		function = "gpio";
++		drive-strength = <8>;
++		bias-pull-up;
++	};
++};
++
++&pm6150_pwrkey {
++	status = "okay";
++};
++
++&pm6150_resin {
++	linux,code = <KEY_VOLUMEDOWN>;
++	status = "okay";
++};
++
++&pm6150_vib {
++	status = "okay";
++};
++
++&pm6150l_gpios {
++	vol_up_default: vol-up-default-state {
++		pins = "gpio2";
++		function = "normal";
++		input-enable;
++		bias-pull-up;
++		power-source = <0>;
++	};
++};
++
++/ {
++	gpio-keys {
++		compatible = "gpio-keys";
++		pinctrl-names = "default";
++		pinctrl-0 = <&vol_up_default>;
++
++		key-volume-up {
++			label = "Volume Up";
++			linux,code = <KEY_VOLUMEUP>;
++			gpios = <&pm6150l_gpios 2 GPIO_ACTIVE_LOW>;
++			debounce-interval = <15>;
++			wakeup-source;
++		};
++	};
++};
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
+index 3f73cb3e2..78ca8be1b 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923.dts
+@@ -6,6 +6,7 @@
+ /dts-v1/;
+ 
+ #include "sm6150-meizu-m1923-common.dtsi"
++#include "sm6150-meizu-m1923-input.dtsi"
+ 
+ /* stock SM6150 PIL carve-outs (talos.dtsi has the QCS615 ones) */
+ /delete-node/ &pil_video_mem;
+

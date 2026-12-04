@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Meizu Note 9 (m1923): PM6150 RTC, ADC channels and ADC-TM, battery,
+ * charger/fuel gauge monitor and board thermistor zones.
+ *
+ * ADC channel setup, battery data (Wingtech K81923AA1, 4000 mAh, OCV tables
+ * from pc-temp-v1-lut) and thermistor assignment come from the stock
+ * Meizu/CAF device tree (GPL-2.0). The battery resistance (172 mOhm) is
+ * the value learned by the stock QG and kept in PM6150 SDAM.
+ */
+
+#include <dt-bindings/iio/qcom,spmi-vadc.h>
+
+/* stock qpnp-rtc-write = <0>: the RTC is read-only for Linux, so no
+ * allow-set-time. Keep wall time in userspace (systemd-timesyncd / NTP). */
+&pm6150_rtc { status = "okay"; };
+
+&pm6150_adc {
+	channel@0 { reg = <ADC5_REF_GND>; qcom,pre-scaling = <1 1>; label = "ref_gnd"; };
+	channel@1 { reg = <ADC5_1P25VREF>; qcom,pre-scaling = <1 1>; label = "vref_1p25"; };
+	channel@83 { reg = <ADC5_VPH_PWR>; qcom,pre-scaling = <1 3>; label = "vph_pwr"; };
+	channel@84 { reg = <ADC5_VBAT_SNS>; qcom,pre-scaling = <1 3>; label = "vbat_sns"; };
+	channel@85 { reg = <0x85>; qcom,pre-scaling = <1 3>; label = "vcoin"; };
+	channel@7  { reg = <0x07>; qcom,pre-scaling = <1 1>; label = "usb_in_i_uv"; };
+	channel@8  { reg = <0x08>; qcom,pre-scaling = <1 16>; label = "usb_in_v_div_16"; };
+	channel@9  { reg = <0x09>; qcom,pre-scaling = <1 1>; label = "chg_temp"; };
+	channel@4a {
+		reg = <ADC5_BAT_THERM_100K_PU>;
+		qcom,hw-settle-time = <200>; qcom,ratiometric;
+		qcom,pre-scaling = <1 1>; label = "bat_therm";
+	};
+	channel@4b {
+		reg = <ADC5_BAT_ID_100K_PU>;
+		qcom,hw-settle-time = <200>; qcom,ratiometric;
+		qcom,pre-scaling = <1 1>; label = "bat_id";
+	};
+	channel@4c {
+		reg = <ADC5_XO_THERM_100K_PU>;
+		qcom,hw-settle-time = <200>; qcom,ratiometric;
+		qcom,pre-scaling = <1 1>; label = "xo_therm";
+	};
+	channel@4e {
+		reg = <ADC5_AMUX_THM2_100K_PU>;
+		qcom,hw-settle-time = <200>; qcom,ratiometric;
+		qcom,pre-scaling = <1 1>; label = "sdm_therm";
+	};
+	channel@50 {
+		reg = <ADC5_AMUX_THM4_100K_PU>;
+		qcom,hw-settle-time = <200>; qcom,ratiometric;
+		qcom,pre-scaling = <1 1>; label = "conn_therm";
+	};
+};
+
+
+&pm6150_adc_tm {
+	status = "okay";
+
+	xo-therm@0 {
+		reg = <0>;
+		io-channels = <&pm6150_adc ADC5_XO_THERM_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+	sdm-therm@1 {
+		reg = <1>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM2_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+	conn-therm@2 {
+		reg = <2>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM4_100K_PU>;
+		qcom,ratiometric;
+		qcom,hw-settle-time-us = <200>;
+	};
+};
+
+
+/ {
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion-polymer";
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4400000>;
+		charge-full-design-microamp-hours = <4000000>;
+		/* 172 mOhm: battery resistance learned by stock QG (PM6150 SDAM 0xb64a) */
+		factory-internal-resistance-micro-ohms = <172000>;
+		charge-term-current-microamp = <280000>;
+		constant-charge-current-max-microamp = <3000000>;
+		constant-charge-voltage-max-microvolt = <4400000>;
+		ocv-capacity-celsius = <0 10 25 40 50>;
+		ocv-capacity-table-0 = <4347400 100
+			4318800 98
+			4293100 96
+			4268800 94
+			4245600 92
+			4223400 90
+			4201700 88
+			4180400 86
+			4159900 84
+			4140700 82
+			4122800 80
+			4103400 78
+			4080400 76
+			4055800 74
+			4032700 72
+			4010000 70
+			3990100 68
+			3975000 66
+			3962400 64
+			3950000 62
+			3937500 60
+			3925500 58
+			3913600 56
+			3902000 54
+			3891200 52
+			3881400 50
+			3872200 48
+			3863300 46
+			3854400 44
+			3846800 42
+			3841400 40
+			3836800 38
+			3832200 36
+			3827100 34
+			3822200 32
+			3817800 30
+			3814000 28
+			3809600 26
+			3803800 24
+			3796900 22
+			3788300 20
+			3776900 18
+			3763700 16
+			3748400 14
+			3733800 12
+			3723200 10
+			3719400 9
+			3716500 8
+			3713600 7
+			3708600 6
+			3687600 5
+			3643700 4
+			3586500 3
+			3508600 2
+			3384600 1
+			3000000 0>;
+		ocv-capacity-table-1 = <4365500 100
+			4336700 98
+			4310300 96
+			4286200 94
+			4263000 92
+			4239600 90
+			4216600 88
+			4194300 86
+			4172600 84
+			4151800 82
+			4132500 80
+			4114600 78
+			4094900 76
+			4071300 74
+			4047000 72
+			4025300 70
+			4005200 68
+			3987900 66
+			3974000 64
+			3961500 62
+			3948200 60
+			3934400 58
+			3919900 56
+			3903100 54
+			3885600 52
+			3870500 50
+			3856200 48
+			3844900 46
+			3837700 44
+			3832100 42
+			3827600 40
+			3823700 38
+			3820300 36
+			3816800 34
+			3813600 32
+			3810500 30
+			3807900 28
+			3804700 26
+			3799800 24
+			3792200 22
+			3783100 20
+			3771400 18
+			3757900 16
+			3742200 14
+			3727200 12
+			3717200 10
+			3713700 9
+			3711100 8
+			3708500 7
+			3703700 6
+			3681100 5
+			3637200 4
+			3579600 3
+			3501200 2
+			3377400 1
+			3000000 0>;
+		ocv-capacity-table-2 = <4379200 100
+			4355600 98
+			4330100 96
+			4305100 94
+			4280900 92
+			4257200 90
+			4233900 88
+			4211000 86
+			4188400 84
+			4166000 82
+			4144200 80
+			4123800 78
+			4104500 76
+			4084300 74
+			4061800 72
+			4039900 70
+			4021000 68
+			4003700 66
+			3987800 64
+			3974000 62
+			3959200 60
+			3938000 58
+			3912500 56
+			3892800 54
+			3878000 52
+			3866000 50
+			3856600 48
+			3848800 46
+			3841300 44
+			3834100 42
+			3827500 40
+			3821400 38
+			3816000 36
+			3811200 34
+			3807200 32
+			3803300 30
+			3799400 28
+			3795200 26
+			3789200 24
+			3780200 22
+			3769700 20
+			3758400 18
+			3745600 16
+			3729900 14
+			3716000 12
+			3706400 10
+			3704100 9
+			3702200 8
+			3700100 7
+			3695300 6
+			3670100 5
+			3626500 4
+			3568900 3
+			3490100 2
+			3366600 1
+			3000000 0>;
+		ocv-capacity-table-3 = <4384900 100
+			4359900 98
+			4335700 96
+			4311700 94
+			4287800 92
+			4264100 90
+			4240800 88
+			4217500 86
+			4194600 84
+			4172000 82
+			4149700 80
+			4128000 78
+			4106500 76
+			4085700 74
+			4065300 72
+			4045600 70
+			4027000 68
+			4009600 66
+			3992800 64
+			3977200 62
+			3961700 60
+			3942100 58
+			3916100 56
+			3894200 54
+			3880200 52
+			3868900 50
+			3858300 48
+			3848300 46
+			3839200 44
+			3830800 42
+			3823300 40
+			3816400 38
+			3810300 36
+			3804700 34
+			3800100 32
+			3795700 30
+			3790700 28
+			3785200 26
+			3778500 24
+			3769900 22
+			3759900 20
+			3748900 18
+			3736200 16
+			3721000 14
+			3706900 12
+			3697800 10
+			3694900 9
+			3693000 8
+			3691100 7
+			3685300 6
+			3658400 5
+			3614400 4
+			3556500 3
+			3477400 2
+			3353500 1
+			3000000 0>;
+		ocv-capacity-table-4 = <4386100 100
+			4359600 98
+			4335400 96
+			4311800 94
+			4288400 92
+			4265000 90
+			4241800 88
+			4218700 86
+			4195800 84
+			4173300 82
+			4150900 80
+			4129100 78
+			4107400 76
+			4086400 74
+			4066000 72
+			4046200 70
+			4027400 68
+			4009500 66
+			3992400 64
+			3976600 62
+			3961300 60
+			3942600 58
+			3917700 56
+			3895500 54
+			3880800 52
+			3868900 50
+			3857700 48
+			3847300 46
+			3837900 44
+			3829200 42
+			3821500 40
+			3814500 38
+			3808300 36
+			3802300 34
+			3796700 32
+			3791300 30
+			3785400 28
+			3779200 26
+			3772000 24
+			3763000 22
+			3752800 20
+			3741800 18
+			3729200 16
+			3713500 14
+			3699900 12
+			3691700 10
+			3688800 9
+			3686800 8
+			3685000 7
+			3678000 6
+			3649400 5
+			3605200 4
+			3547200 3
+			3467800 2
+			3343800 1
+			3000000 0>;
+	};
+};
+
+&pm6150_lsid0 {
+	pm6150_charger: charger@1000 {
+		compatible = "qcom,pm6150-charger";
+		reg = <0x1000>, <0x4800>;
+		io-channels = <&pm6150_adc ADC5_USB_IN_V_16>,
+			      <&pm6150_adc ADC5_USB_IN_I>,
+			      <&pm6150_adc ADC5_BAT_THERM_100K_PU>,
+			      <&pm6150_adc ADC5_AMUX_THM4_100K_PU>;
+		io-channel-names = "usbin_v", "usbin_i", "batt_therm", "conn_therm";
+		monitored-battery = <&battery>;
+	};
+};
+
+/ {
+	thermal-zones {
+		xo-therm {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pm6150_adc_tm 0>;
+			trips { xo_trip: trip0 { temperature = <95000>; hysteresis = <0>; type = "passive"; }; };
+		};
+		sdm-therm {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pm6150_adc_tm 1>;
+			trips { sdm_trip: trip0 { temperature = <95000>; hysteresis = <0>; type = "passive"; }; };
+		};
+		conn-therm {
+			polling-delay-passive = <0>;
+			polling-delay = <5000>;
+			thermal-sensors = <&pm6150_adc_tm 2>;
+			trips { conn_trip: trip0 { temperature = <95000>; hysteresis = <0>; type = "passive"; }; };
+		};
+	};
+};

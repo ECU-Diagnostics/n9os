@@ -1,0 +1,13 @@
+/dts-v1/;
+/plugin/;
+/ {
+	model = "Meizu Note 9 mainline";
+	compatible = "qcom,sm6150-qrd", "qcom,sm6150", "qcom,qrd";
+	qcom,board-id = <11 0>;
+	fragment@0 {
+		target = <&soc>;
+		__overlay__ {
+			n9,abl-overlay = "empty";
+		};
+	};
+};

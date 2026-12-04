@@ -1,0 +1,9 @@
+n9-comp/Cargo.toml: новых зависимостей нет.
+ext-image-copy-capture-v1 и ext-image-capture-source-v1 уже есть в
+smithay::reexports::wayland_protocols (wayland-protocols 0.32, feature staging)
+на rev 24647fc8. Свой XML и wayland-scanner не нужны.
+
+Клиент — отдельный крейт clients/n9-capture/Cargo.toml (не править n9-comp/Cargo.toml):
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+libc = "0.2"

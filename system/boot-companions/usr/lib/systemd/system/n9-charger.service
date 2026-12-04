@@ -1,0 +1,8 @@
+[Unit]
+Description=Note9: charger mode loop (long Power -> graphical, unplug -> poweroff)
+After=basic.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/n9-charger
+Restart=no

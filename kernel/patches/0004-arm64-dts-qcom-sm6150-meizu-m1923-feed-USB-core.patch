@@ -1,0 +1,29 @@
+From 7612790713bd83bf2bc20080e8014055e52e5f5a Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:00:38 +0600
+Subject: [PATCH 04/49] arm64: dts: qcom: sm6150-meizu-m1923: feed USB core
+ from UTMI clock
+
+The board uses USB in HS-only mode without the QMP PHY, so there is no
+PIPE clock. Select UTMI as the pipe clock source, otherwise the DWC3
+core does not come out of reset. Verified on hardware (gadget NCM up).
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
+index ac3378227..c55d07313 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-usb.dtsi
+@@ -20,6 +20,8 @@ &usb_1 {
+ 	maximum-speed = "high-speed";
+ 	phys = <&usb_1_hsphy>;
+ 	phy-names = "usb2-phy";
++	/* HS-only: no QMP pipe clock, feed the core from UTMI */
++	qcom,select-utmi-as-pipe-clk;
+ 	status = "okay";
+ };
+ 
+

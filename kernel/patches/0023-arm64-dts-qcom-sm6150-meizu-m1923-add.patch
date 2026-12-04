@@ -1,0 +1,27 @@
+From 581a17b7474f2b7afb310ed5926649b6192f0091 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:40:19 +0600
+Subject: [PATCH 23/49] arm64: dts: qcom: sm6150-meizu-m1923: add
+ #cooling-cells to all CPUs
+
+---
+ arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-soc.dtsi | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-soc.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-soc.dtsi
+index 84ba7c44a..a92f024fe 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-soc.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-soc.dtsi
+@@ -242,3 +242,11 @@ map0 {
+ 		};
+ 	};
+ };
++
++/* talos.dtsi gives #cooling-cells only to cpu0/cpu6; the CPU thermal maps use every core */
++&cpu1 { #cooling-cells = <2>; };
++&cpu2 { #cooling-cells = <2>; };
++&cpu3 { #cooling-cells = <2>; };
++&cpu4 { #cooling-cells = <2>; };
++&cpu5 { #cooling-cells = <2>; };
++&cpu7 { #cooling-cells = <2>; };
+

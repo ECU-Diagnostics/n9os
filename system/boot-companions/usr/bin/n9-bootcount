@@ -1,0 +1,33 @@
+#!/bin/bash
+# n9-bootcount - userspace side of the initramfs boot counter (misc @0x40000, see /usr/lib/n9/n9bc.sh)
+#   show                 print record, BCB command, /run/n9/boot.env
+#   ok [--wait N]        boot is good: fail=0 (waits for system running|degraded + N s, default 60)
+#                        refuses in rescue mode (N9_MODE=rescue) unless --force: rescue must not "heal" the counter
+#   reset [--force]      fail=0 now (no wait); same rescue rule
+#   mark-poweroff        pwroff=1 (called on clean poweroff; init uses it with arch.charger=mark)
+set -u
+B=""; N9BC_TMP=$(mktemp /run/n9bc.XXXXXX) || exit 1; trap 'rm -f "$N9BC_TMP"' EXIT
+. /usr/lib/n9/n9bc.sh
+[ -r /run/n9/boot.env ] && . /run/n9/boot.env
+cmd=${1:-show}; shift || true
+force=0; wait=60
+while [ $# -gt 0 ]; do case "$1" in --force) force=1;; --wait) wait=${2:-60}; shift;; esac; shift; done
+s=""; n9bc_read; st=$N9BC_STATE
+case "$cmd" in
+show)
+  echo "misc: ${N9BC_DEV:-none} state=$st fail=$N9BC_FAIL boots=$N9BC_BOOTS pwroff=$N9BC_PWROFF"
+  [ -n "$N9BC_DEV" ] && echo "bcb command: '$(n9bc_bcb_cmd)'"
+  [ -r /run/n9/boot.env ] && cat /run/n9/boot.env; exit 0;;
+ok|reset)
+  [ "$st" = ok ] || [ "$st" = empty ] || [ "$st" = corrupt ] || { echo "n9-bootcount: state $st, not writing" >&2; exit 1; }
+  if [ "${N9_MODE:-normal}" = rescue ] && [ $force = 0 ]; then echo "n9-bootcount: rescue boot, counter kept (use --force)" >&2; exit 0; fi
+  if [ "$cmd" = ok ]; then
+    for i in $(seq 1 600); do s=$(systemctl is-system-running 2>/dev/null); case "$s" in running|degraded) break;; esac; sleep 1; done
+    sleep "$wait"; n9bc_read
+  fi
+  n9bc_write 0 "$N9BC_BOOTS" 0 && echo "n9-bootcount: fail=0 boots=$N9BC_BOOTS (${s:-now})";;
+mark-poweroff)
+  [ "$st" = ok ] || [ "$st" = empty ] || exit 0
+  n9bc_write "$N9BC_FAIL" "$N9BC_BOOTS" 1;;
+*) echo "usage: n9-bootcount show|ok [--wait N] [--force]|reset [--force]|mark-poweroff" >&2; exit 2;;
+esac

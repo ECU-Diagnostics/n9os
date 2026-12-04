@@ -1,0 +1,19 @@
+From 75b895e5561142f4bd4e4902de8f5a56a307f04b Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 02:05:22 +0600
+Subject: [PATCH 39/49] arm64: configs: meizu-m1923: PM6150 charger monitor
+
+---
+ arch/arm64/configs/meizu-m1923.config | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/configs/meizu-m1923.config b/arch/arm64/configs/meizu-m1923.config
+index a65bc6ff7..78d9fe8dd 100644
+--- a/arch/arm64/configs/meizu-m1923.config
++++ b/arch/arm64/configs/meizu-m1923.config
+@@ -313,3 +313,4 @@ CONFIG_DRM_MSM_DPU=y
+ CONFIG_DRM_PANEL_MEIZU_M1923_HX83112A=m
+ CONFIG_BACKLIGHT_CLASS_DEVICE=y
+ CONFIG_RTC_DRV_PM8XXX=y
++CONFIG_CHARGER_QCOM_PM6150=m
+

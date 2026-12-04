@@ -1,0 +1,7 @@
+[Unit]
+Description=N9OS: прогрев общих библиотек в кэш страниц
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/n9-prewarm
+Nice=19
+IOSchedulingClass=idle

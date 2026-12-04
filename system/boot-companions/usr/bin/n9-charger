@@ -1,0 +1,54 @@
+#!/usr/bin/python3 -I
+# n9-charger: minimal charger mode. UNTESTED on the device.
+# - confirms the boot (counter), screen off after 10 s, CPUs 1-7 offline
+# - Power held >= 1.5 s -> restore, systemctl isolate graphical.target
+# - charger unplugged (no "online" power_supply of type USB/Mains) for 5 s -> poweroff
+import glob, os, struct, select, subprocess, time
+EV = struct.Struct('llHHi')  # aarch64 input_event: 24 B
+def w(p, v):
+    try:
+        with open(p, 'w') as f: f.write(v)
+    except OSError: pass
+def r(p):
+    try:
+        with open(p) as f: return f.read().strip()
+    except OSError: return ''
+def plugged():
+    for d in glob.glob('/sys/class/power_supply/*'):
+        if r(d + '/type') in ('USB', 'Mains') and r(d + '/online') == '1': return True
+    return not glob.glob('/sys/class/power_supply/*/online')  # unknown -> assume plugged
+def cpus(on):
+    for c in glob.glob('/sys/devices/system/cpu/cpu[1-7]/online'): w(c, '1' if on else '0')
+def bl_all():
+    return glob.glob('/sys/class/backlight/*/brightness')
+subprocess.run(['/usr/bin/n9-bootcount', 'reset'], check=False)
+saved = {p: r(p) for p in bl_all()}
+fds = []
+for e in glob.glob('/dev/input/event*'):
+    try: fds.append(os.open(e, os.O_RDONLY | os.O_NONBLOCK))
+    except OSError: pass
+cpus(False); t0 = time.time(); dark = False; down = None; unpl = None
+while True:
+    rd, _, _ = select.select(fds, [], [], 0.5)
+    for fd in rd:
+        try: data = os.read(fd, EV.size * 32)
+        except OSError: continue
+        for i in range(0, len(data) - EV.size + 1, EV.size):
+            _, _, typ, code, val = EV.unpack_from(data, i)
+            if typ == 1 and code == 116:
+                down = time.time() if val == 1 else (None if val == 0 else down)
+                if dark and val == 1:
+                    for p, v in saved.items(): w(p, v)
+                    dark = False; t0 = time.time()
+    now = time.time()
+    if down and now - down >= 1.5:
+        cpus(True)
+        for p, v in saved.items(): w(p, v)
+        subprocess.run(['systemctl', 'isolate', 'graphical.target']); break
+    if not dark and now - t0 > 10:
+        for p in saved: w(p, '0')
+        dark = True
+    if plugged(): unpl = None
+    elif unpl is None: unpl = now
+    elif now - unpl > 5:
+        cpus(True); subprocess.run(['systemctl', 'poweroff']); break

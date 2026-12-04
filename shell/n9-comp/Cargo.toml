@@ -1,0 +1,35 @@
+[package]
+name = "n9-comp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "N9OS phone compositor (smithay)"
+publish = false
+
+[dependencies]
+smithay = { git = "https://github.com/Smithay/smithay", rev = "24647fc8d00131eb7f388efed26e35ea316b0018", default-features = false, features = [
+  "wayland_frontend", "desktop",
+  "backend_winit", "backend_drm", "backend_gbm", "backend_egl", "backend_udev",
+  "backend_libinput", "backend_session", "backend_session_libseat",
+  "renderer_gl", "renderer_pixman",
+] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+fontdue = "0.9"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
+[profile.dev]
+debug = 1
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 1
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# N9OS: простаивающий поток blocking завершается (см. vendor/blocking/N9OS-PATCH.md)
+[patch.crates-io]
+blocking = { path = "../vendor/blocking" }

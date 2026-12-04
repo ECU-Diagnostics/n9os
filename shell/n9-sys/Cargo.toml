@@ -1,0 +1,28 @@
+[package]
+name = "n9-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "N9OS: быстрые клиенты системных служб (NM, BlueZ, ModemManager, UPower, звук, sysfs) на zbus без опроса"
+
+[lib]
+name = "n9_sys"
+
+[[bin]]
+name = "n9-sysctl"
+path = "src/bin/n9-sysctl.rs"
+
+[dependencies]
+zbus = "5"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 2

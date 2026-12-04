@@ -1,0 +1,27 @@
+From 9e67a7eb0f7c19664174f3ab547a20eaf1020607 Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:46:39 +0600
+Subject: [PATCH 01/49] dt-bindings: vendor-prefixes: Add Meizu
+
+Add the vendor prefix for Meizu Technology Co., Ltd., a Chinese
+smartphone manufacturer.
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ Documentation/devicetree/bindings/vendor-prefixes.yaml | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index c981a1337..068058269 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -1069,6 +1069,8 @@ patternProperties:
+     description: Medion AG
+   "^megachips,.*":
+     description: MegaChips
++  "^meizu,.*":
++    description: Meizu Technology Co., Ltd.
+   "^mele,.*":
+     description: Shenzhen MeLE Digital Technology Ltd.
+   "^melexis,.*":
+

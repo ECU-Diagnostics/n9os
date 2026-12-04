@@ -1,0 +1,6 @@
+[Unit]
+Description=Note9: charger mode (boot by cable while off)
+Requires=basic.target
+Wants=n9-charger.service
+After=basic.target
+AllowIsolate=yes

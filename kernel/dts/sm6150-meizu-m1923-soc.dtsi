@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Meizu Note 9 (m1923): SoC-level fixups on top of talos.dtsi
+ * (QCS615 base) for the SM6150 firmware found on this phone.
+ *
+ * Values marked "stock" come from the Meizu/CAF Android kernel device
+ * tree (sm6150 lpm-levels, OSM LUT as read back by qcom-cpufreq-hw on
+ * this phone).
+ */
+
+/*
+ * CPU OPPs. qcom-cpufreq-hw reads the OSM LUT programmed by firmware; on
+ * m1923 it reports (verified, mainline cpufreq-hw + icc-osm-l3):
+ *   silver: 300000 576000 748800 1017600 1209600 1363200 1516800 1593600 1708800
+ *   gold:   300000 652800 768000 979200 1017600 1209600 1363200 1516800 1708800 1900800 2016000
+ * which is identical to stock Android. talos.dtsi (QCS615) has 998400 and
+ * 1094400 instead, and lacks 1708800 (silver) and 2016000 (gold), giving
+ * "failed to update OPP for freq=..." and capping both clusters.
+ * Bandwidth votes reuse the neighbouring talos values.
+ */
+&cpu0_opp_table {
+	/delete-node/ opp-998400000;
+
+	opp-1017600000 {
+		opp-hz = /bits/ 64 <1017600000>;
+		opp-peak-kBps = <(451000 * 4) (806400 * 16)>;
+	};
+
+	opp-1708800000 {
+		opp-hz = /bits/ 64 <1708800000>;
+		opp-peak-kBps = <(1017000 * 4) (1363200 * 16)>;
+	};
+};
+
+&cpu6_opp_table {
+	/delete-node/ opp-1094400000;
+
+	opp-2016000000 {
+		opp-hz = /bits/ 64 <2016000000>;
+		opp-peak-kBps = <(1555000 * 4) (1363200 * 16)>;
+	};
+};
+
+/*
+ * Cluster idle states: stock sm6150 lpm-levels compose the PSCI state as
+ * (L3 mode << 4) | cpu rail-pc, i.e. cx-ret 0x124 -> 0x41001244 and
+ * llcc-off 0xb24 -> 0x4100b244. talos.dtsi uses 0x41001344/0x4100b344 and
+ * swaps the entry latencies of the two states. Values below are stock.
+ */
+&cluster_sleep_1 {
+	arm,psci-suspend-param = <0x41001244>;
+	entry-latency-us = <3638>;
+	exit-latency-us = <4562>;
+	min-residency-us = <8467>;
+};
+
+&cluster_sleep_2 {
+	arm,psci-suspend-param = <0x4100b244>;
+	entry-latency-us = <3263>;
+	exit-latency-us = <6562>;
+	min-residency-us = <9826>;
+};
+
+/*
+ * CPU thermal: talos.dtsi only has 115 C critical trips on the CPU tsens
+ * zones, so nothing throttles before the hardware reset. Add a 90 C passive
+ * trip on every CPU sensor (cpuss-* = silver, cpu-1-* = gold) cooled by
+ * cpufreq. LMh/userspace skin control are not covered here.
+ */
+&{/thermal-zones/cpuss-0-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpuss_0_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpuss_0_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpuss-1-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpuss_1_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpuss_1_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpuss-2-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpuss_2_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpuss_2_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpuss-3-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpuss_3_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpuss_3_alert0>;
+			cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu5 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu-1-0-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpu_1_0_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpu_1_0_alert0>;
+			cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu-1-1-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpu_1_1_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpu_1_1_alert0>;
+			cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu-1-2-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpu_1_2_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpu_1_2_alert0>;
+			cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu-1-3-thermal} {
+	polling-delay-passive = <250>;
+
+	trips {
+		cpu_1_3_alert0: trip-point0 {
+			temperature = <90000>;
+			hysteresis = <5000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			trip = <&cpu_1_3_alert0>;
+			cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						 <&cpu7 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+		};
+	};
+};
+
+/* talos.dtsi gives #cooling-cells only to cpu0/cpu6; the CPU thermal maps use every core */
+&cpu1 { #cooling-cells = <2>; };
+&cpu2 { #cooling-cells = <2>; };
+&cpu3 { #cooling-cells = <2>; };
+&cpu4 { #cooling-cells = <2>; };
+&cpu5 { #cooling-cells = <2>; };
+&cpu7 { #cooling-cells = <2>; };

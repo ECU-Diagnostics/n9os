@@ -1,0 +1,172 @@
+From 8b07fea271795ac4fa72cb7db9d54ae6a104b3bd Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 01:59:16 +0600
+Subject: [PATCH 34/49] arm64: dts: qcom: sm6150-meizu-m1923: clock LPASS
+ macros like stock
+
+The first boot with APR up (pd-mapper fix) showed what the SM6150 ADSP
+firmware accepts:
+
+  qcom-q6afe aprsvc:service:4:4: cmd = 0x100f3 returned error = 0x2
+  va_macro 62f20000.codec: __pm_clk_enable: failed to enable clk ..., error -22
+  q6afe: cmd = 0x100f4 returned error = 0x3 (Unknown cmd 0x100f4)
+  va_macro ...: __pm_clk_enable failed -110
+  qcom-sm6150-lpass-lpi-pinctrl 62b40000.pinctrl: __pm_clk_enable failed -110
+
+followed by a TZ secure watchdog reset.
+
+ - AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST (0x100f4) does not exist in
+   this firmware, so LPASS_HW_MACRO_VOTE / LPASS_HW_DCODEC_VOTE cannot
+   be used. Stock never votes them either.
+ - Stock is bolero 1.x with "qcom,va-without-decimation". There
+   bolero_mclk_mux_tbl routes the VA macro's and (for 48 kHz-family
+   playback) the RX macro's MCLK_MUX0 request to the TX macro, so the
+   whole codec runs from TX_CORE (AFE clock 0x30c) / TX_NPL (0x30d) at
+   19.2 MHz. VA_CORE (0x30b) is never requested by stock and the ADSP
+   rejects it with EBADPARAM. RX_CORE/RX_NPL (0x30e/0x30f, 22.5792 MHz)
+   are only used for native 44.1 kHz, which mainline does not support.
+
+So drop the vote clocks everywhere, feed VA, TX and RX from TX_CORE and
+TX_NPL, and give the LPI pin controller the TX core clock. That clock
+is not needed by the hardware (stock lpi_pinctrl has none), but it
+keeps the pin controller from probing and touching LPASS registers
+before the ADSP/AFE is up. CAF does the same thing with its lpi_dev_up
+gate. The assigned rate makes sure the AFE request carries 19.2 MHz
+even if the pin controller is the first user.
+
+The VA macro now has a single clock, which the sm8250 va-macro binding
+does not allow (it wants mclk/macro/dcodec). The SM6150 LPI binding is
+updated to the single "core" clock.
+
+Clock IDs and frequencies come from the stock Meizu dtbo (audio-ref-clk
+nodes). The mux behaviour is from CAF techpack/audio
+asoc/codecs/bolero/{bolero-cdc,rx-macro,va-macro}.c (sm6150 branch).
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ .../qcom,sm6150-lpass-lpi-pinctrl.yaml        | 11 ++--
+ .../dts/qcom/sm6150-meizu-m1923-audio.dtsi    | 52 +++++++++++++------
+ 2 files changed, 42 insertions(+), 21 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/pinctrl/qcom,sm6150-lpass-lpi-pinctrl.yaml b/Documentation/devicetree/bindings/pinctrl/qcom,sm6150-lpass-lpi-pinctrl.yaml
+index 4dccca296..3f5187e68 100644
+--- a/Documentation/devicetree/bindings/pinctrl/qcom,sm6150-lpass-lpi-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/qcom,sm6150-lpass-lpi-pinctrl.yaml
+@@ -23,13 +23,13 @@ properties:
+ 
+   clocks:
+     items:
+-      - description: LPASS Core voting clock
+-      - description: LPASS Audio voting clock
++      - description:
++          LPASS core clock (SM6150 has no LPASS HW vote support in the
++          ADSP firmware, the TX core clock is used instead)
+ 
+   clock-names:
+     items:
+       - const: core
+-      - const: audio
+ 
+ patternProperties:
+   "-state$":
+@@ -82,9 +82,8 @@ examples:
+     lpi_tlmm: pinctrl@62b40000 {
+         compatible = "qcom,sm6150-lpass-lpi-pinctrl";
+         reg = <0x62b40000 0x20000>;
+-        clocks = <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-                 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+-        clock-names = "core", "audio";
++        clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++        clock-names = "core";
+         gpio-controller;
+         #gpio-cells = <2>;
+         gpio-ranges = <&lpi_tlmm 0 0 32>;
+diff --git a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-audio.dtsi b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-audio.dtsi
+index 055a96eeb..35995922a 100644
+--- a/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-audio.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm6150-meizu-m1923-audio.dtsi
+@@ -101,9 +101,18 @@ &soc {
+ 	lpass_tlmm: pinctrl@62b40000 {
+ 		compatible = "qcom,sm6150-lpass-lpi-pinctrl";
+ 		reg = <0x0 0x62b40000 0x0 0x20000>;
+-		clocks = <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+-		clock-names = "core", "audio";
++		/*
++		 * The SM6150 ADSP firmware has no LPASS HW vote command
++		 * (AFE 0x100f4 -> "Unknown cmd", ADSP_EUNSUPPORTED) and the
++		 * stock lpi_pinctrl node has no clocks at all.  Use the TX
++		 * core clock (the clock every bolero 1.x macro runs from)
++		 * so that the pin controller only probes once the ADSP/AFE
++		 * is up and the LPASS core is clocked while it is accessed.
++		 */
++		clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++		clock-names = "core";
++		assigned-clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++		assigned-clock-rates = <19200000>;
+ 		gpio-controller;
+ 		#gpio-cells = <2>;
+ 		gpio-ranges = <&lpass_tlmm 0 0 32>;
+@@ -231,10 +240,16 @@ vamacro: codec@62f20000 {
+ 		compatible = "qcom,sm8250-lpass-va-macro";
+ 		reg = <0x0 0x62f20000 0x0 0x1000>;
+ 
+-		clocks = <&q6afecc LPASS_CLK_ID_VA_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
+-		clock-names = "mclk", "macro", "dcodec";
++		/*
++		 * Stock (bolero 1.x, "qcom,va-without-decimation"): the VA
++		 * macro has no decimators and bolero_mclk_mux_tbl[VA] routes
++		 * its MCLK_MUX0 request to the TX macro, i.e. VA is clocked
++		 * from TX_CORE (AFE clk id 0x30c, 19.2 MHz).  The VA_CORE
++		 * clock (0x30b) is never requested by stock and this ADSP
++		 * answers it with ADSP_EBADPARAM.  No HW votes (unsupported).
++		 */
++		clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>;
++		clock-names = "mclk";
+ 
+ 		#clock-cells = <0>;
+ 		clock-output-names = "fsgen";
+@@ -247,12 +262,11 @@ txmacro: txmacro@62ec0000 {
+ 		pinctrl-0 = <&tx_swr_active>, <&dmic01_active>, <&dmic23_active>;
+ 		pinctrl-names = "default";
+ 
++		/* stock tx_core_clk 0x30c / tx_npl_clk 0x30d, 19.2 MHz */
+ 		clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 			 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 			 <&vamacro>;
+-		clock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
++		clock-names = "mclk", "npl", "fsgen";
+ 
+ 		#clock-cells = <0>;
+ 		clock-output-names = "mclk";
+@@ -305,12 +319,20 @@ rxmacro: rxmacro@62ee0000 {
+ 		pinctrl-0 = <&rx_swr_active>;
+ 		pinctrl-names = "default";
+ 
+-		clocks = <&q6afecc LPASS_CLK_ID_RX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_CLK_ID_RX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_MACRO_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+-			 <&q6afecc LPASS_HW_DCODEC_VOTE LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++		/*
++		 * Stock rx-macro uses MCLK_MUX0 for all non-native (48 kHz
++		 * family) playback: bolero_mclk_mux_tbl[RX][MUX0] = TX, so
++		 * the RX macro runs from the TX core clock through the GFMUX
++		 * (rx_mclk_mode_muxsel 0x62c25020 left at 0).  Its own
++		 * rx_core_clk 0x30e / rx_npl_clk 0x30f (22.5792 MHz) are
++		 * only switched in for native 44.1 kHz (MCLK_MUX1), which
++		 * mainline does not implement.  Mainline asks for 19.2 MHz,
++		 * which matches TX_CORE.
++		 */
++		clocks = <&q6afecc LPASS_CLK_ID_TX_CORE_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
++			 <&q6afecc LPASS_CLK_ID_TX_CORE_NPL_MCLK LPASS_CLK_ATTRIBUTE_COUPLE_NO>,
+ 			 <&vamacro>;
+-		clock-names = "mclk", "npl", "macro", "dcodec", "fsgen";
++		clock-names = "mclk", "npl", "fsgen";
+ 
+ 		#clock-cells = <0>;
+ 		clock-output-names = "mclk";
+

@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Meizu Note 9 (m1923, SM6150): Adreno 612 GPU + RGMU enable fragment.
+ *
+ * Include from the board .dts AFTER talos.dtsi (which already provides the
+ * gpu, gmu (rgmu), gpucc and adreno_smmu nodes, all status = "disabled").
+ * Stock values taken from the decoded stock DT (msm_gpu: chipid 0x06010200,
+ * pil_gpu: qcom,firmware-name = "a612_zap", qcom,pas-id = 13,
+ * pil_gpu_mem: gpu_region@0x97015000 size 0x2000).
+ */
+
+/*
+ * Meizu/SM6150 stock reserved-memory map puts the GPU zap-shader region at
+ * 0x97015000 (right after ipa_gsi_region@97010000), not at 0x97715000 as in
+ * the QCS615/talos map.  If the board DT reserves its own memory map instead
+ * of inheriting talos.dtsi's, drop this override and define pil_gpu_mem there.
+ */
+&pil_gpu_mem {
+	reg = <0x0 0x97015000 0x0 0x2000>;
+};
+
+&gpu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	/* Meizu-signed, copied from phone /vendor/firmware/a612_zap.{mdt,b00..b02} */
+	firmware-name = "qcom/sm6150/meizu/m1923/a612_zap.mdt";
+};

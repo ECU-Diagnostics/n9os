@@ -1,0 +1,87 @@
+# Maintainer: heliumra
+# N9OS: сессия и компоненты. Собирается через ~/n9os-build/arm-makepkg.sh из ГОТОВЫХ aarch64-бинарей (см. stage.sh).
+# Пакеты: n9-session (сессия, юниты, конфиги, n9-switch) + по пакету на каждый найденный в bin/ бинарь + мета n9os.
+# Установка пакетов НИЧЕГО не включает: режим по умолчанию = Plasma (файла /etc/n9/session-mode нет).
+pkgbase=n9os
+pkgver=0.3.0
+pkgrel=1
+arch=(aarch64)
+url=https://example.invalid/n9os
+license=(MIT)
+options=(!strip !debug !lto)
+
+_crates=(n9-comp n9-shell n9-notifyd n9-powerd n9-lock n9-keyboard n9-polkit n9-dialer n9-sms n9-settings n9-clock)
+pkgname=(n9-session)
+_have=()
+for _c in "${_crates[@]}"; do
+  if [ -f "$startdir/bin/$_c" ]; then pkgname+=("$_c"); _have+=("$_c"); fi
+done
+pkgname+=(n9os)
+
+_gfx=(wayland libxkbcommon libdrm mesa libglvnd dbus)
+
+package_n9-session() {
+  pkgdesc="N9OS: запуск сессии, user-юниты, откат на Plasma (n9-switch)"
+  depends=(systemd dbus greetd bash)
+  install=n9-session.install
+  backup=(etc/n9/session.conf etc/n9/session.env)
+  cd "$startdir"
+  install -Dm755 bin/n9-session "$pkgdir/usr/bin/n9-session"
+  install -Dm755 n9-switch "$pkgdir/usr/bin/n9-switch"
+  install -Dm644 greetd-n9.toml "$pkgdir/usr/share/n9os/greetd-n9.toml"
+  install -Dm644 etc/session.conf "$pkgdir/etc/n9/session.conf"
+  install -Dm644 etc/session.env "$pkgdir/etc/n9/session.env"
+  install -Dm755 prewarm/n9-prewarm "$pkgdir/usr/bin/n9-prewarm"
+  install -Dm644 systemd-system/n9-prewarm.service "$pkgdir/usr/lib/systemd/system/n9-prewarm.service"
+  install -Dm644 systemd-system/n9-prewarm.timer "$pkgdir/usr/lib/systemd/system/n9-prewarm.timer"
+  install -Dm644 environment.d/50-n9-a11y.conf "$pkgdir/usr/lib/environment.d/50-n9-a11y.conf"
+  install -Dm644 etc/xdg-desktop-portal/n9-portals.conf "$pkgdir/etc/xdg-desktop-portal/n9-portals.conf"
+  [ -f DEPLOY.md ] && install -Dm644 DEPLOY.md "$pkgdir/usr/share/doc/n9os/DEPLOY.md"
+  local f d
+  while IFS= read -r -d '' f; do
+    install -Dm644 "$f" "$pkgdir/usr/lib/systemd/user/${f#systemd-user/}"
+  done < <(find systemd-user -type f -print0)
+}
+
+_pkgbin() {
+  cd "$startdir"
+  install -Dm755 "bin/$1" "$pkgdir/usr/bin/$1"
+}
+
+for _c in "${_have[@]}"; do
+  eval "package_$_c() { pkgdesc=\"N9OS: $_c\"; depends=(\"\${_gfx[@]}\"); _pkgbin $_c; _extra_$( echo $_c | tr - _ ) 2>/dev/null || true; }"
+done
+
+# Дополнительные файлы отдельных крейтов (функции вызываются из package_<крейт> выше; нет файла — пропуск)
+_extra_n9_notifyd() {
+  local svc=""
+  if [ -f "$startdir/extra/org.freedesktop.Notifications.service" ]; then
+    svc="$startdir/extra/org.freedesktop.Notifications.service"
+  elif [ -f "$startdir/files/org.freedesktop.Notifications.service" ]; then
+    svc="$startdir/files/org.freedesktop.Notifications.service"
+  fi
+  [ -n "$svc" ] && install -Dm644 "$svc" "$pkgdir/usr/share/dbus-1/services/org.freedesktop.Notifications.service"
+  [ -f "$startdir/extra/n9-notifyctl" ] && install -Dm755 "$startdir/extra/n9-notifyctl" "$pkgdir/usr/bin/n9-notifyctl"
+  return 0
+}
+_extra_n9_lock() {
+  depends+=(pam)
+  [ -f "$startdir/extra/pam.d-n9-lock" ] && install -Dm644 "$startdir/extra/pam.d-n9-lock" "$pkgdir/etc/pam.d/n9-lock"
+  return 0
+}
+# Только пакет n9-powerd. Тот же путь в n9-session — конфликт владельца файла.
+_extra_n9_powerd() {
+  install -Dm644 "$startdir/files/50-n9-power.rules" "$pkgdir/usr/share/polkit-1/rules.d/50-n9-power.rules"
+  return 0
+}
+
+# Ящик приложений читает только /usr/share/applications.
+_extra_n9_settings() {
+  install -Dm644 "$startdir/files/n9-settings.desktop" "$pkgdir/usr/share/applications/n9-settings.desktop"
+  return 0
+}
+
+package_n9os() {
+  pkgdesc="N9OS: мета-пакет (сессия + все компоненты, найденные при сборке)"
+  depends=(n9-session "${_have[@]}")
+}

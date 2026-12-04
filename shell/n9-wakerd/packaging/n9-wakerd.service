@@ -1,0 +1,48 @@
+[Unit]
+Description=n9: помощник пробуждения из сна для будильника (CAP_WAKE_ALARM)
+Documentation=file:///usr/share/doc/n9-wakerd/README
+After=dbus.socket
+Requires=dbus.socket
+
+[Service]
+Type=dbus
+BusName=org.n9.WakeAlarm1
+ExecStart=/usr/bin/n9-wakerd
+User=n9-wake
+Group=n9-wake
+# единственное право — ставить пробуждающие таймеры (CLOCK_REALTIME_ALARM)
+AmbientCapabilities=CAP_WAKE_ALARM
+CapabilityBoundingSet=CAP_WAKE_ALARM
+NoNewPrivileges=yes
+# 78 (EX_CONFIG) = нет CAP_WAKE_ALARM: перезапуск бесполезен
+RestartPreventExitStatus=78
+Restart=on-failure
+RestartSec=2
+StartLimitIntervalSec=0
+# песочница: помощнику нужны только системная шина и timerfd
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=no
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+MemoryMax=32M
+TasksMax=32
+
+# Включать при загрузке не обязательно: D-Bus-активация (org.n9.WakeAlarm1.service) поднимает его
+# при первом вызове Set от n9-clock. Но тогда пробуждение до первого запуска n9-clock не поставлено.
+[Install]
+WantedBy=multi-user.target

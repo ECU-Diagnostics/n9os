@@ -1,0 +1,24 @@
+--- a/drivers/net/wireless/ath/ath10k/coredump.c	2026-10-25 01:52:54.168561375 +0600
++++ b/drivers/net/wireless/ath/ath10k/coredump.c	2026-10-25 01:52:54.168561375 +0600
+@@ -1649,11 +1649,21 @@
+ {
+ 	struct ath10k_fw_crash_data *crash_data = ar->coredump.fw_crash_data;
+ 
++	/* n9: fw_crash_data is NULL when coredump_mask=0 */
++	if (!crash_data)
++		return;
++
+ 	vfree(crash_data->ramdump_buf);
++	crash_data->ramdump_buf = NULL;
++	crash_data->ramdump_buf_len = 0;
+ }
+ 
+ void ath10k_coredump_destroy(struct ath10k *ar)
+ {
++	/* n9: fw_crash_data is NULL when coredump_mask=0 */
++	if (!ar->coredump.fw_crash_data)
++		return;
++
+ 	if (ar->coredump.fw_crash_data->ramdump_buf) {
+ 		vfree(ar->coredump.fw_crash_data->ramdump_buf);
+ 		ar->coredump.fw_crash_data->ramdump_buf = NULL;

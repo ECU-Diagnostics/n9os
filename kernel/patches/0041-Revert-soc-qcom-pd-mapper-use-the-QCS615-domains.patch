@@ -1,0 +1,27 @@
+From 09d9331bef3b9496301126d278a47df75fab1f8e Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Sat, 24 Oct 2026 02:06:13 +0600
+Subject: [PATCH 41/49] Revert "soc: qcom: pd-mapper: use the QCS615 domains
+ for SM6150"
+
+Kept out of the image until the LPASS macro clock fixes are verified:
+with pd-mapper serving domains, ADSP audio_pd comes up and the macros
+touched unclocked registers (TZ-sec-wdt at 01:40).
+
+---
+ drivers/soc/qcom/qcom_pd_mapper.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/soc/qcom/qcom_pd_mapper.c b/drivers/soc/qcom/qcom_pd_mapper.c
+index 10684fc49..64ca99d7f 100644
+--- a/drivers/soc/qcom/qcom_pd_mapper.c
++++ b/drivers/soc/qcom/qcom_pd_mapper.c
+@@ -652,7 +652,6 @@ static const struct of_device_id qcom_pdm_domains[] __maybe_unused = {
+ 	{ .compatible = "qcom,sdm845", .data = sdm845_domains, },
+ 	{ .compatible = "qcom,sm4250", .data = sm6115_domains, },
+ 	{ .compatible = "qcom,sm6115", .data = sm6115_domains, },
+-	{ .compatible = "qcom,sm6150", .data = qcs615_domains, },
+ 	{ .compatible = "qcom,sm6350", .data = sm6350_domains, },
+ 	{ .compatible = "qcom,sm7150", .data = sm7150_domains, },
+ 	{ .compatible = "qcom,sm7225", .data = sm6350_domains, },
+

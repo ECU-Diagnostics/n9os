@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Meizu Note 9 (m1923) USB. Stock: dwc3 a600000 otg, HS only (SS qmp phy disabled,
+ * usb-nop-xceiv), qusb supplies vdd=pm6150_l4, vdda18=pm6150_l11, vdda33=pm6150_l17.
+ * Regulator labels below (pm6150_l4/l11/l17) must be defined by ml-dts
+ * (qcom,pm6150-rpmh-regulators). Adjust names if ml-dts uses others.
+ */
+#include <dt-bindings/usb/pd.h>
+
+&usb_1_hsphy {
+	vdd-supply = <&pm6150_l4>;
+	vdda-pll-supply = <&pm6150_l11>;
+	vdda-phy-dpdm-supply = <&pm6150_l17>;
+	status = "okay";
+};
+
+/*
+ * Dual role: pm6150_typec (TCPM) watches CC and flips the dwc3 role switch;
+ * as a source it powers VBUS from pm6150_vbus (the charger's OTG boost).
+ * Attached to a PC we stay a sink + gadget, so NCM debugging still works.
+ */
+&usb_1 {
+	dr_mode = "otg";
+	usb-role-switch;
+	maximum-speed = "high-speed";
+	phys = <&usb_1_hsphy>;
+	phy-names = "usb2-phy";
+	/* HS-only: no QMP pipe clock, feed the core from UTMI */
+	qcom,select-utmi-as-pipe-clk;
+	status = "okay";
+
+	port {
+		usb_1_role_switch: endpoint {
+			remote-endpoint = <&pm6150_hs_in>;
+		};
+	};
+};
+
+&pm6150_vbus {
+	regulator-min-microamp = <500000>;
+	regulator-max-microamp = <1500000>;
+	status = "okay";
+};
+
+&pm6150_typec {
+	vdd-vbus-supply = <&pm6150_vbus>;
+	status = "okay";
+
+	connector {
+		compatible = "usb-c-connector";
+
+		power-role = "dual";
+		data-role = "dual";
+		try-power-role = "sink";
+
+		source-pdos = <PDO_FIXED(5000, 1500,
+					 PDO_FIXED_DUAL_ROLE |
+					 PDO_FIXED_USB_COMM |
+					 PDO_FIXED_DATA_SWAP)>;
+		sink-pdos = <PDO_FIXED(5000, 2000,
+				       PDO_FIXED_DUAL_ROLE |
+				       PDO_FIXED_USB_COMM |
+				       PDO_FIXED_DATA_SWAP)>;
+		op-sink-microwatt = <10000000>;
+
+		port {
+			pm6150_hs_in: endpoint {
+				remote-endpoint = <&usb_1_role_switch>;
+			};
+		};
+	};
+};

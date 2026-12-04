@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Meizu Note 9 (m1923) - display fragment: MDSS/DPU/DSI0/14nm PHY, the Himax
+ * HX83112A video-mode panel, early simple-framebuffer over the bootloader
+ * splash region.
+ *
+ * Include AFTER talos.dtsi, pm6150.dtsi, pm6150l.dtsi and the board's
+ * rpmh regulator nodes (labels vreg_l4a, vreg_l13a = pm6150, vreg_l3c =
+ * pm6150l). WLED (&pm6150l_wled) is configured at the end of this file.
+ *
+ * Values from the stock dtb #11 (boot-live.img) and the QRD overlay dtbo #12
+ * "dsi_hx83112a_truly_vid_display" (Meizu/CAF, GPL-2.0).
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/clock/qcom,qcs615-dispcc.h>
+#include <dt-bindings/clock/qcom,qcs615-gcc.h>
+
+/ {
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * ABL/XBL DisplayDxe leave the panel scanning out of
+		 * cont_splash_region (stock dmesg: "splash mem for disp:1
+		 * add:9c000000 size:2400000"). Pixel format is an assumption
+		 * (same as FP4/other Qualcomm UEFI: a8r8g8b8, stride 1080*4).
+		 * CONFIG_EARLY_SPLASH draws the Arch logo into it at
+		 * early_initcall; CONFIG_FB_SIMPLE (not simpledrm) keeps it alive
+		 * until msm takes over.
+		 */
+		framebuffer0: framebuffer@9c000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x9c000000 0x0 (1080 * 2244 * 4)>;
+			width = <1080>;
+			height = <2244>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+			memory-region = <&cont_splash_mem>;
+
+			/* keep scanout alive across clk/genpd late cleanup */
+			clocks = <&dispcc DISP_CC_MDSS_AHB_CLK>,
+				 <&gcc GCC_DISP_HF_AXI_CLK>,
+				 <&dispcc DISP_CC_MDSS_MDP_CLK>,
+				 <&dispcc DISP_CC_MDSS_VSYNC_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_CLK>,
+				 <&dispcc DISP_CC_MDSS_BYTE0_INTF_CLK>,
+				 <&dispcc DISP_CC_MDSS_PCLK0_CLK>,
+				 <&dispcc DISP_CC_MDSS_ESC0_CLK>;
+			power-domains = <&dispcc MDSS_CORE_GDSC>;
+		};
+	};
+
+	/*
+	 * PM6150L LCDB (+/-5.x V panel bias). Mainline has no LCDB driver; the
+	 * bootloader leaves it on (same approach as sm7225-fairphone-fp4).
+	 * Stock: lcdb_ldo_vreg / lcdb_ncp_vreg, 4.6..6.0 V.
+	 */
+	lcdb_dummy: regulator-lcdb-dummy {
+		compatible = "regulator-fixed";
+		regulator-name = "lcdb_dummy";
+		regulator-min-microvolt = <5500000>;
+		regulator-max-microvolt = <5500000>;
+	};
+
+	reserved-memory {
+		/* stock node has no no-map; no-map lets early-splash map it WC */
+		cont_splash_mem: cont-splash@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x2400000>;
+			no-map;
+		};
+	};
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_dsi0 {
+	/* stock qcom,ctrl-supply-entry vdda-1p2 = pm6150l L3, 1.232 V */
+	vdda-supply = <&vreg_l3c>;
+	status = "okay";
+
+	panel: panel@0 {
+		compatible = "meizu,m1923-hx83112a";
+		reg = <0>;
+
+		backlight = <&pm6150l_wled>;
+		reset-gpios = <&tlmm 91 GPIO_ACTIVE_LOW>;
+
+		vddio-supply = <&vreg_l13a>;	/* 1.8 V */
+		vsp-supply = <&lcdb_dummy>;
+		vsn-supply = <&lcdb_dummy>;
+
+		pinctrl-0 = <&panel_reset_active &panel_te_active>;
+		pinctrl-1 = <&panel_reset_suspend &panel_te_active>;
+		pinctrl-names = "default", "sleep";
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
+};
+
+&mdss_dsi0_phy {
+	/*
+	 * stock vdda-0p9 = pm6150 L4 (0.875..0.975 V). Needs the
+	 * "drm/msm/dsi/phy: 14nm: Request vcca on SM6150" fix (driver asked
+	 * for "vdda" before).
+	 */
+	vcca-supply = <&vreg_l4a>;
+	status = "okay";
+};
+
+&tlmm {
+	/* stock sde_dsi_active / sde_dsi_suspend */
+	panel_reset_active: panel-reset-active-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	panel_reset_suspend: panel-reset-suspend-state {
+		pins = "gpio91";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* stock sde_te_active: TE, unused in video mode but configured */
+	panel_te_active: panel-te-active-state {
+		pins = "gpio90";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};
+
+/*
+ * Stock: qcom,string-cfg = <0x7> (strings 0..2), 4095 levels.
+ * Verified on hardware with a runtime overlay (backlight class 0..4095).
+ */
+&pm6150l_wled {
+	qcom,num-strings = <3>;
+	qcom,current-limit-microamp = <20000>;
+	default-brightness = <1600>;
+
+	status = "okay";
+};

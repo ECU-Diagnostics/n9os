@@ -1,0 +1,16 @@
+# N9OS: greetd запускает единую точку входа n9-session login.
+# Она сама выбирает сессию по /etc/n9/session-mode (n9|plasma; нет файла = plasma) и
+# при 3 падениях n9 за 2 минуты автоматически уходит в Plasma (флаг /var/lib/n9-session/force-plasma).
+# Если бинарь n9-session удалён/повреждён — sh сразу запускает прежнюю Plasma-обёртку (вход не ломается).
+# НЕ АКТИВНО, пока не установлено: n9-switch install-greetd (затем перезапуск greetd только по решению интегратора).
+# Откат: n9-switch restore-greetd (возвращает /etc/greetd/config.toml.pre-n9).
+[terminal]
+vt = 1
+
+[default_session]
+command = "/bin/sh -c '[ -x /usr/bin/n9-session ] && exec /usr/bin/n9-session login; exec /usr/local/bin/n9-plasma-session2'"
+user = "user"
+
+[initial_session]
+command = "/bin/sh -c '[ -x /usr/bin/n9-session ] && exec /usr/bin/n9-session login; exec /usr/local/bin/n9-plasma-session2'"
+user = "user"

@@ -1,0 +1,31 @@
+[package]
+name = "n9-gfx"
+version = "0.1.0"
+edition = "2021"
+description = "Общий быстрый UI-каркас N9OS: canvas, текст, значки, виджеты, Wayland-приложение"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd", "png-format"] }
+fontdue = "0.9" # только тип Metrics (растеризация -- raster.rs на ttf-parser)
+ttf-parser = "0.25"
+resvg = { version = "0.45", default-features = false }
+libc = "0.2"
+n9-gpu = { path = "../n9-gpu" }
+glow = "0.16"
+# сырые указатели wl_display/wl_surface для EGL (libwayland грузится на лету)
+wayland-backend = { version = "0.3", features = ["client_system", "dlopen"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 2

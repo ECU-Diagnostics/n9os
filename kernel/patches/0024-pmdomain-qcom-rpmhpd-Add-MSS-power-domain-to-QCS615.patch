@@ -1,0 +1,26 @@
+From b3780b8bd87d7264b2e3edd2d5ce684e669803fb Mon Sep 17 00:00:00 2001
+From: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+Date: Fri, 23 Oct 2026 23:43:39 +0600
+Subject: [PATCH 24/49] pmdomain: qcom: rpmhpd: Add MSS power domain to QCS615
+
+The QCS615/SM6150 modem subsystem needs the MSS rail (mss.lvl) as a
+proxy power domain for the remoteproc. Add it to qcs615_rpmhpds[].
+
+Signed-off-by: Iulii V. <62816856+ECU-Diagnostics@users.noreply.github.com>
+---
+ drivers/pmdomain/qcom/rpmhpd.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/pmdomain/qcom/rpmhpd.c b/drivers/pmdomain/qcom/rpmhpd.c
+index fa8fed5bd..f2e83a0d6 100644
+--- a/drivers/pmdomain/qcom/rpmhpd.c
++++ b/drivers/pmdomain/qcom/rpmhpd.c
+@@ -912,6 +912,7 @@ static const struct rpmhpd_desc qcs8300_desc = {
+ static struct rpmhpd *qcs615_rpmhpds[] = {
+ 	[RPMHPD_CX] = &cx,
+ 	[RPMHPD_CX_AO] = &cx_ao,
++	[RPMHPD_MSS] = &mss,
+ };
+ 
+ static const struct rpmhpd_desc qcs615_desc = {
+

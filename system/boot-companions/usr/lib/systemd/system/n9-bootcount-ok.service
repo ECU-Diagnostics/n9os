@@ -1,0 +1,12 @@
+[Unit]
+Description=Note9: confirm good boot (reset initramfs fail counter in misc)
+After=multi-user.target
+ConditionPathExists=/run/n9/boot.env
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/n9-bootcount ok --wait 60
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target
