@@ -18,6 +18,52 @@ GPU-accelerated rendering in the shell, and fixes for random freezes (eMMC CQE) 
 Not finished: the shell is a **prototype**; suspend does not really work; camera, sensors, and some peripherals are
 unfinished or unconfirmed. Some code comments and UI strings are in Russian.
 
+## Documentation
+
+- [docs/porting-guide.md](docs/porting-guide.md) - the full story and technique, stage by stage: persuading the stock
+  bootloader (ABL) to boot a mainline kernel (DTB with symbols, board-id overlay in the recovery DTBO, boot image header),
+  display and touch, remote processors, Wi-Fi/modem, stability (eMMC CQE), btrfs without Android, boot counter and rescue
+  root, kernel performance tuning with numbers, power, camera, sensors, and a list of what does not work.
+- [docs/audio.md](docs/audio.md) - audio bring-up: symptoms, causes, fixes and checks (speaker, microphone, calls, video).
+- [docs/sleep-and-power.md](docs/sleep-and-power.md) - idle power (the interconnect `sync_state` finding, 0.8 W to a
+  normal idle), screen/GPS drains, charging and fuel gauge, and the honest state of suspend.
+- [docs/status.md](docs/status.md) - what works and what does not, [docs/boot-flow.md](docs/boot-flow.md),
+  [docs/kernel.md](docs/kernel.md).
+
+## Highlights
+
+- **Stock bootloader, mainline kernel.** The unlocked ABL boots a 7.3 kernel from the recovery partition once the DTB has
+  `__symbols__` (`dtc -@`), `msm-id`/`board-id` match, and a small `board-id <11 0>` overlay sits in the recovery DTBO.
+  A BCB command in `misc` makes the normal power-on boot it. `abl`/`xbl` are never touched.
+- **Display.** The bootloader's DSI scan-out had to be stopped before the DPU attaches its IOMMU domain, otherwise an
+  SMMU fault storm ended in a secure-watchdog reset.
+- **Audio.** SHM-bridge fix to start the ADSP, a DSP queue fix (PipeWire was spinning at 94 % CPU), a SoundWire frame fix
+  and a codec reset-pin fix for the microphone, then two-way calls through the modem.
+- **Stability.** Random silent SoC deaths came from eMMC command queueing; disabled in the DT.
+- **Speed.** `ssbd=force-on` removed a firmware call from every kernel entry on the big cores:
+  syscall 22.7 us to 1.09 us (0.22 us with `irqchip.gicv3_pseudo_nmi=0`), `find` 4.19 s to 0.11 s.
+- **Idle power.** Interconnect providers waiting for a crypto device that had no driver kept DDR at 1804 MHz; releasing
+  `sync_state` moved DDR to 547 MHz for 93 % of the time.
+- **btrfs root without Android**, snapshots, rescue root and a boot-failure counter in the initramfs.
+- **Camera:** one raw frame from the rear sensor (25 Oct 2026); a usable camera was not achieved.
+- **Suspend does not reach deep sleep** - see [docs/sleep-and-power.md](docs/sleep-and-power.md).
+
+## Screenshots of the Rust shell (prototype)
+
+Captured during development with sample content; strings are partly Russian.
+
+<p>
+<img src="docs/screens/home.png" width="22%" alt="Home screen">
+<img src="docs/screens/app-drawer.png" width="22%" alt="App drawer">
+<img src="docs/screens/recents.png" width="22%" alt="Recent apps">
+<img src="docs/screens/lock-screen-pin.png" width="22%" alt="Lock screen">
+</p>
+<p>
+<img src="docs/screens/app-search.png" width="22%" alt="App search">
+<img src="docs/screens/clock.png" width="22%" alt="Clock">
+<img src="docs/screens/polkit-dialog.png" width="22%" alt="Authentication dialog">
+</p>
+
 ## Layout
 
 ```

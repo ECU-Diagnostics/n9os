@@ -1,4 +1,4 @@
-# Maintainer: heliumra
+# Maintainer: Iulii V.
 # N9OS: сессия и компоненты. Собирается через ~/n9os-build/arm-makepkg.sh из ГОТОВЫХ aarch64-бинарей (см. stage.sh).
 # Пакеты: n9-session (сессия, юниты, конфиги, n9-switch) + по пакету на каждый найденный в bin/ бинарь + мета n9os.
 # Установка пакетов НИЧЕГО не включает: режим по умолчанию = Plasma (файла /etc/n9/session-mode нет).
