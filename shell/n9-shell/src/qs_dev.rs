@@ -1,5 +1,5 @@
 // КОНТРАКТ: tiles, on_tap, poll, toggle_bt, cycle_sound, toggle_saver.
-// Плитки: Bluetooth (ord 2), Звук (4), Батарея (5).
+// Плитки: Bluetooth (ord 2), Звук (4), Батарея (5), OTG (17, только если есть порт Type-C).
 // Короткое нажатие Bluetooth обрабатывает qs_menu (здесь toggle_bt).
 // Звук: цикл «со звуком / вибро / без звука». Батарея: режим экономии, подпись с процентом.
 // poll возвращает true только если mode или saver реально сменились.
@@ -19,11 +19,13 @@ pub(super) enum SoundMode {
 pub(super) struct State {
     pub mode: SoundMode,
     pub saver: bool,
+    /// OTG: None — порта нет (плитку не показываем), Some(true) — dual (хост при переходнике).
+    pub otg: Option<bool>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { mode: SoundMode::Ring, saver: false }
+        Self { mode: SoundMode::Ring, saver: false, otg: None }
     }
 }
 
@@ -57,11 +59,16 @@ pub(super) fn tiles(shell: &Shell) -> Vec<TileSpec> {
         "—".into()
     };
     let bat_icon = if st.charging { "battery-100-charging" } else { "battery-100" };
-    vec![
+    let mut v = vec![
         shade::spec(2, Tile::Bt, "network-bluetooth-activated", "Bluetooth", bt_sub, st.bt, true),
         shade::spec(4, Tile::Sound, snd_icon, "Звук", snd_sub, snd_on, true),
         shade::spec(5, Tile::Battery, bat_icon, "Батарея", bat_sub, shell.dev.saver, true),
-    ]
+    ];
+    if let Some(on) = shell.dev.otg {
+        let sub = if on { "Вкл" } else { "Только заряд" };
+        v.push(shade::spec(17, Tile::Otg, "drive-removable-media-usb", "OTG", sub, on, true));
+    }
+    v
 }
 
 pub(super) fn on_tap(shell: &mut Shell, id: Tile) -> bool {
@@ -72,6 +79,10 @@ pub(super) fn on_tap(shell: &mut Shell, id: Tile) -> bool {
         }
         Tile::Battery => {
             toggle_saver(shell);
+            true
+        }
+        Tile::Otg => {
+            toggle_otg(shell);
             true
         }
         _ => false,
@@ -114,12 +125,38 @@ pub(super) fn toggle_saver(shell: &mut Shell) {
     let _ = crate::sys::write_pref("battery-saver", if shell.dev.saver { "1\n" } else { "0\n" });
 }
 
+/// Порт Type-C: udev (90-n9-otg.rules) открывает port_type на запись всем, root не нужен.
+const OTG_PORT: &str = "/sys/class/typec/port0/port_type";
+
+/// «[dual] source sink» → Some(true); «dual source [sink]» → Some(false); нет файла → None.
+fn parse_otg(txt: &str) -> Option<bool> {
+    let sel = txt.split_whitespace().find(|w| w.starts_with('['))?;
+    Some(sel != "[sink]")
+}
+
+fn read_otg() -> Option<bool> {
+    if cfg!(test) {
+        return None;
+    }
+    std::fs::read_to_string(OTG_PORT).ok().and_then(|t| parse_otg(&t))
+}
+
+pub(super) fn toggle_otg(shell: &mut Shell) {
+    let Some(on) = shell.dev.otg else { return };
+    let want = !on;
+    if cfg!(test) || std::fs::write(OTG_PORT, if want { "dual" } else { "sink" }).is_ok() {
+        shell.dev.otg = Some(want);
+    }
+}
+
 pub(super) fn poll(shell: &mut Shell) -> bool {
     let saver = crate::sys::pref_flag("battery-saver");
     let mode = ringer_mode(shell);
-    let ch = saver != shell.dev.saver || mode != shell.dev.mode;
+    let otg = if cfg!(test) { shell.dev.otg } else { read_otg() };
+    let ch = saver != shell.dev.saver || mode != shell.dev.mode || otg != shell.dev.otg;
     shell.dev.saver = saver;
     shell.dev.mode = mode;
+    shell.dev.otg = otg;
     ch
 }
 
@@ -226,6 +263,22 @@ mod tests {
         assert_eq!(mutes(&s), 2);
         assert_eq!(crate::sys::read_pref("ringer").trim(), "ring");
         assert_eq!(tiles(&s).into_iter().find(|t| t.id == Tile::Sound).unwrap().sub, "40%");
+    }
+
+    #[test]
+    fn otg_tile_only_with_port_and_toggles() {
+        assert_eq!(parse_otg("[dual] source sink\n"), Some(true));
+        assert_eq!(parse_otg("dual source [sink]\n"), Some(false));
+        assert_eq!(parse_otg("dual source sink"), None);
+        let mut s = sh();
+        assert!(tiles(&s).iter().all(|t| t.id != Tile::Otg), "без порта плитки нет");
+        s.dev.otg = Some(false);
+        let t = tiles(&s).into_iter().find(|t| t.id == Tile::Otg).unwrap();
+        assert_eq!((t.on, t.sub.as_str()), (false, "Только заряд"));
+        assert!(on_tap(&mut s, Tile::Otg));
+        assert_eq!(s.dev.otg, Some(true));
+        let t = tiles(&s).into_iter().find(|t| t.id == Tile::Otg).unwrap();
+        assert_eq!((t.on, t.sub.as_str()), (true, "Вкл"));
     }
 
     #[test]

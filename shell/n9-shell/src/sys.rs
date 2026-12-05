@@ -347,7 +347,7 @@ pub fn pref_flag(name: &str) -> bool {
 
 fn logind_manager(method: &'static str) {
     std::thread::spawn(move || {
-        let Ok(c) = zbus::blocking::Connection::system() else { return };
+        let Ok(c) = n9_sys::dbusutil::system() else { return };
         let _ = c.call_method(
             Some("org.freedesktop.login1"),
             "/org/freedesktop/login1",
@@ -360,7 +360,7 @@ fn logind_manager(method: &'static str) {
 
 fn logind_session(method: &'static str) {
     std::thread::spawn(move || {
-        let Ok(c) = zbus::blocking::Connection::system() else { return };
+        let Ok(c) = n9_sys::dbusutil::system() else { return };
         let _ = c.call_method(
             Some("org.freedesktop.login1"),
             "/org/freedesktop/login1/session/auto",

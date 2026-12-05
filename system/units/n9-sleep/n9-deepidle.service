@@ -1,0 +1,11 @@
+[Unit]
+Description=n9: глубокий простой ядер (cpuidle state1-2) со сторожем обрывов
+After=n9-up.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/local/sbin/n9-deepidle.sh
+ExecStopPost=/bin/sh /usr/local/sbin/n9-deepidle.sh stop
+
+[Install]
+WantedBy=multi-user.target

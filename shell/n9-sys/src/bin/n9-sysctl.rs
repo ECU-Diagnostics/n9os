@@ -20,7 +20,7 @@ fn usage() -> ! {
 }
 
 fn sys() -> Connection {
-    Connection::system().unwrap_or_else(|e| {
+    n9_sys::dbusutil::system().unwrap_or_else(|e| {
         eprintln!("нет системной шины: {e}");
         std::process::exit(1)
     })
@@ -97,7 +97,7 @@ fn main() {
         (Some("bt"), Some("disconnect")) => ok(bluez::disconnect(&sys(), s(2).unwrap_or_else(|| usage()))),
         (Some("bt"), Some("remove")) => ok(bluez::remove(&sys(), s(2).unwrap_or_else(|| usage()))),
         (Some("modem"), _) => println!("{:#?}", mm::read(&sys())),
-        (Some("battery"), _) => println!("{:#?}", upower::read(Connection::system().ok().as_ref())),
+        (Some("battery"), _) => println!("{:#?}", upower::read(n9_sys::dbusutil::system().ok().as_ref())),
         (Some("vol"), None) | (Some("vol"), Some("get")) => println!("{:?}", audio::read()),
         (Some("vol"), Some("set")) => ok(audio::set_volume(s(2).and_then(|x| x.parse().ok()).unwrap_or_else(|| usage()))),
         (Some("vol"), Some("mute")) => ok(audio::set_mute(true)),

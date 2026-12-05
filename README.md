@@ -58,8 +58,11 @@ unfinished or unconfirmed. Some code comments and UI strings are in Russian.
 - **Less memory.** The hidden notification shade releases its GPU buffers after 20 s; the compositor-driven Recents
   view no longer spawns a duplicate client. Measured on the phone: about 980 MB used in the N9OS session versus
   about 1.6 GB in Plasma Mobile on the same system.
-- Known issue: the shell can occasionally hang at start-up while waiting for another session service; restarting
-  `n9-shell` fixes it, a proper timeout is being added.
+- **OTG tile** in quick settings (USB-C port dual role / charge only).
+- **Fixed:** the shell could hang at start-up waiting forever for a D-Bus reply from UPower (black screen after
+  unlock). All system/session D-Bus calls from `n9-sys` now have a 3 s reply timeout.
+- **Auto-suspend** after 60 s of screen-off, power key wakes the phone. The SoC still does not reach its deepest sleep
+  state (the ADSP stays awake) - see [docs/sleep-and-power.md](docs/sleep-and-power.md#update-5-december-2026).
 
 ## Screenshots of the Rust shell (prototype)
 

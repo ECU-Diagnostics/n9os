@@ -1,0 +1,12 @@
+[Unit]
+Description=n9: автосон при погашенном экране (кнопка питания будит)
+After=n9-up.service n9-deepidle.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/local/sbin/n9-autosleep.sh
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -196,9 +196,28 @@ sleep in that period.
 Use `systemd-run --on-active=N systemctl suspend` (a detached `nohup` inside a remote shell gets killed); watch the
 counters in `qcom_stats`; a restart of ModemManager is not allowed from automated scripts.
 
-### Not confirmed
+### Update, 5 December 2026
 
-Whether anything after 3 November changed this.
+- **Clock controllers never synced.** `gcc` and `gpucc` waited forever for `sync_state` because their consumer
+  `506d000.gmu` (`qcom,adreno-rgmu`) never binds a driver of its own - the GPU driver uses it directly. Until
+  `sync_state`, every power domain the bootloader left on stays on (for example the unused UFS GDSC, holding a CX vote).
+  Adding `fw_devlink.sync_state=timeout` to the kernel command line makes the kernel force it after the deferred-probe
+  timeout (seen at about 23 s). `pd_ignore_unused` was dropped from the command line; `clk_ignore_unused` is still there.
+- **Wi-Fi power save is not the blocker**: a sleep test with it on gave the same result, and the ath10k connection is torn
+  down over suspend anyway (no WoWLAN).
+- **Per-subsystem counters** are available in `/sys/kernel/debug/qcom_stats` (the driver is built in). They show the
+  **modem sleeping** through suspend (177 s of a 180 s test), but the **ADSP not sleeping at all after about 14.6 s of
+  boot**. AOSD/CXSD/DDR are still zero.
+- One ADSP-side holder was a debugging option: `soundwire_qcom keepalive=1` kept both SoundWire controllers, and through
+  device links the RX/TX/VA macros, runtime-active forever. With `keepalive=0` they suspend and playback still works.
+  The ADSP still stays awake, though; ruled out so far: PipeWire, iio-sensor-proxy, both hexagonrpcd protection domains,
+  the LPASS clocks (the ADSP slept with them on between 10.5 and 14.6 s). **Open.**
+- **Auto-suspend is now on** (`system/units/n9-sleep/`): `n9-autosleep` suspends after 60 s of screen-off when no audio
+  is playing and no one holds a block inhibitor, and asks the power daemon to wake the screen after a power-key wake;
+  `n9-deepidle` re-enables cpuidle state1/2 after boot, with a crash guard (two unclean resets while armed switch it
+  off). `n9-no-sleep` was retired: ModemManager is disabled on this build, Wi-Fi reconnects after resume, and the
+  watchdog kills after resume did not recur with deep idle on. Power key wakes the phone, the screen comes on.
+  The real sleep current is not measured yet.
 
 ---
 

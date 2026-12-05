@@ -95,7 +95,7 @@ pub(super) fn page_for(k: Tile) -> Option<&'static str> {
         Tile::Mute | Tile::Sound => Some("sound"),
         Tile::Battery => Some("battery"),
         Tile::Theme | Tile::Night | Tile::Rotate => Some("display"),
-        Tile::Screenshot | Tile::Record | Tile::Torch | Tile::Keyboard | Tile::Location | Tile::Caffeine | Tile::Dnd | Tile::Airplane
+        Tile::Screenshot | Tile::Record | Tile::Torch | Tile::Keyboard | Tile::Location | Tile::Otg | Tile::Caffeine | Tile::Dnd | Tile::Airplane
         | Tile::Lock | Tile::Settings | Tile::Power | Tile::Na(_) => None,
     }
 }

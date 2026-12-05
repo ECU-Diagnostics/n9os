@@ -23,7 +23,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { system: Connection::system().ok(), session: Connection::session().ok(), audio_events: true }
+        Config { system: crate::dbusutil::system().ok(), session: crate::dbusutil::session().ok(), audio_events: true }
     }
 }
 

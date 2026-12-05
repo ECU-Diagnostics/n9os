@@ -9,6 +9,20 @@ pub type Props = HashMap<String, OwnedValue>;
 
 pub const PROPS: &str = "org.freedesktop.DBus.Properties";
 
+/// Потолок ожидания ответа на вызов метода. Без него зависшая на старте служба
+/// (UPower 05.12: оболочка ждала GetAll вечно и не рисовала ни кадра) вешала вызывающего навсегда.
+pub const METHOD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Системная шина с потолком ожидания ответа METHOD_TIMEOUT.
+pub fn system() -> Result<Connection> {
+    zbus::blocking::connection::Builder::system()?.method_timeout(METHOD_TIMEOUT).build()
+}
+
+/// Сессионная шина с потолком ожидания ответа METHOD_TIMEOUT.
+pub fn session() -> Result<Connection> {
+    zbus::blocking::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()
+}
+
 /// Все свойства интерфейса за один вызов.
 pub fn get_all(c: &Connection, dest: &str, path: &str, iface: &str) -> Result<Props> {
     let m = c.call_method(Some(dest), path, Some(PROPS), "GetAll", &(iface,))?;
