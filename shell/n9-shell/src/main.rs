@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Через сколько спрятанная шторка отпускает свои буферы.
+const IDLE_RELEASE: Duration = Duration::from_secs(20);
 use n9_gfx::present::{gpu_explicit, gpu_wanted, GpuOff, GpuWin};
 use n9_gfx::{Canvas, Gfx};
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
@@ -64,7 +67,7 @@ use wayland_protocols_wlr::output_power_management::v1::client::{
     zwlr_output_power_v1::{self, ZwlrOutputPowerV1},
 };
 
-/// Префикс для поиска системных файлов (отладка на ПК: N9_ROOT=~/n9os-build/armroot).
+/// Префикс для поиска системных файлов (отладка на ПК: N9_ROOT=~/n9-build/armroot).
 pub fn root() -> &'static str {
     static R: OnceLock<String> = OnceLock::new();
     R.get_or_init(|| std::env::var("N9_ROOT").unwrap_or_default())
@@ -181,6 +184,8 @@ struct Surf {
     waiting: Option<Instant>,
     /// Слой уведён за экран; wl_surface и EGL живы.
     parked: bool,
+    /// С какого момента слой за экраном (для отпускания буферов шторки).
+    parked_at: Option<Instant>,
     /// Успешный кадр уже был — прятать margin-ом можно только после этого.
     buffered: bool,
     /// Геометрия уже ушла композитору.
@@ -207,6 +212,8 @@ struct TopEnt {
 }
 
 struct Wm {
+    /// Когда кнопка «Закрыть» последний раз закрыла окно (защита от двойного тапа).
+    last_close: Option<Instant>,
     registry: RegistryState,
     seat_state: SeatState,
     output: OutputState,
@@ -364,6 +371,7 @@ impl Wm {
             configured: false,
             waiting: None,
             parked: false,
+            parked_at: None,
             buffered: false,
             armed: false,
             park_wh: (0, 0),
@@ -407,6 +415,9 @@ impl Wm {
         if place.size.1 > 0 {
             sf.h = place.size.1;
         }
+        if parked != sf.parked || sf.parked_at.is_none() {
+            sf.parked_at = parked.then(Instant::now);
+        }
         sf.parked = parked;
         sf.armed = true;
         sf.park_wh = (w, h);
@@ -436,6 +447,11 @@ impl Wm {
     fn sync_panel(&mut self, kind: Kind, need: bool) {
         let idx = self.surfs.iter().position(|s| s.kind == kind);
         let Some(idx) = idx else {
+            // Задачи рисует композитор: запасной слой n9-recents заранее не держим (полноэкранные
+            // буферы впустую). Понадобится, только если композитор не ответил — тогда need станет true.
+            if kind == Kind::Recents && !need && ui::tasks::comp_overview_wanted() {
+                return;
+            }
             // скрытые — только когда известен размер, чтобы margin увёл слой целиком
             if need || self.known_screen().is_some() {
                 self.spawn(kind, need);
@@ -623,6 +639,23 @@ impl Wm {
         sf.buffered = true;
     }
 
+    /// Шторка, спрятанная за экран дольше IDLE_RELEASE, отпускает EGL-поверхность: её цепочка
+    /// полноэкранных буферов (3–4 × 10 МБ) освобождается. Следующий кадр создаст поверхность заново.
+    fn release_idle_buffers(&mut self, now: Instant) {
+        for sf in self.surfs.iter_mut() {
+            if sf.kind != Kind::Shade || !sf.parked || !sf.buffered || sf.waiting.is_some() {
+                continue;
+            }
+            if sf.parked_at.is_some_and(|t| now.saturating_duration_since(t) >= IDLE_RELEASE) {
+                if let Some(g) = sf.gpu.as_mut() {
+                    g.drop_surface();
+                    sf.buffered = false;
+                    eprintln!("n9-shell: шторка спрятана {} с — буферы отпущены", IDLE_RELEASE.as_secs());
+                }
+            }
+        }
+    }
+
     /// Показать/спрятать панели и перерисовать грязные. Слои не уничтожаются.
     fn pump(&mut self) {
         let now = Instant::now();
@@ -635,6 +668,7 @@ impl Wm {
         self.sync_panel(Kind::Recents, self.shell.need_recents());
         self.sync_panel(Kind::Osd, self.shell.need_osd());
         self.sync_panel(Kind::Popup, self.shell.need_popup());
+        self.release_idle_buffers(now);
         for i in 0..self.surfs.len() {
             let (kind, ok) = {
                 let s = &self.surfs[i];
@@ -754,6 +788,33 @@ impl Wm {
                         t.h.close();
                     }
                 }
+                Action::CloseActive => {
+                    // Двойной тап, пока окно ещё закрывается (Qt — до секунды), не закрывает второе.
+                    let now = Instant::now();
+                    if self.last_close.is_some_and(|t| now.duration_since(t) < Duration::from_millis(1200)) {
+                        continue;
+                    }
+                    // Активное окно; если активного нет (фокус у оболочки) — самое свежее.
+                    // Звонок и будильник не закрываем; hidden не ставим: окно, спросившее
+                    // «Сохранить?», должно остаться в задачах.
+                    let pick = self
+                        .tops
+                        .iter()
+                        .position(|t| t.info.activated && ui::close_takes(&t.info))
+                        .or_else(|| {
+                            self.tops
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| ui::close_takes(&t.info))
+                                .max_by_key(|(_, t)| t.info.seq)
+                                .map(|(i, _)| i)
+                        });
+                    if let Some(t) = pick.and_then(|i| self.tops.get(i)) {
+                        t.h.close();
+                        self.last_close = Some(now);
+                    }
+                    self.shell.dirty |= ui::D_GEST;
+                }
                 Action::CaptureThumbs(true) => {
                     let ids = thumbs::capture_order(&self.shell.tops);
                     let want: Vec<(u64, String, String)> = ids
@@ -799,15 +860,7 @@ impl Wm {
         self.shell.tops = self.tops.iter().map(|t| t.info.clone()).collect();
         prelaunch::on_tops(&self.shell.tops);
         self.shell.has_tops = self.tops_mgr.is_some();
-        self.shell.dirty |= D_RECENTS;
-    }
-
-    fn app_open(&self) -> bool {
-        if self.tops_mgr.is_some() {
-            self.tops.iter().any(|t| !t.info.minimized)
-        } else {
-            !sys::showing_desktop()
-        }
+        self.shell.dirty |= D_RECENTS | ui::D_GEST;
     }
 
     fn kind_of(&self, s: &wl_surface::WlSurface) -> Option<Kind> {
@@ -817,7 +870,7 @@ impl Wm {
     fn t_down(&mut self, s: &wl_surface::WlSurface, id: i32, x: f64, y: f64) {
         let Some(k) = self.kind_of(s) else { return };
         let Some(src) = k.src() else { return };
-        let open = if src == Src::Gest { self.app_open() } else { false };
+        let open = if src == Src::Gest { self.shell.closable() } else { false };
         self.touch_src = Some(k);
         self.finger = true;
         self.shell.touch_down(src, id, x as f32, y as f32, Instant::now(), open);
@@ -1092,6 +1145,10 @@ fn main() {
     let comp_tx = {
         let (tx, wake) = (tx.clone(), wake.clone());
         ui::tasks::comp_worker(move |cmd| {
+            if cmd == ui::tasks::CompCmd::ToggleKeyboard {
+                // К задачам отношения не имеет: запасной слой задач не открывать.
+                return;
+            }
             ui::tasks::comp_overview_unavailable();
             if cmd != ui::tasks::CompCmd::Show(false) {
                 let _ = tx.send(dbus::Ev::Recents(true));
@@ -1129,6 +1186,7 @@ fn main() {
         None
     };
     let mut wm = Wm {
+        last_close: None,
         registry: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output: OutputState::new(&globals, &qh),
@@ -1697,7 +1755,8 @@ fn shown_place(kind: Kind) -> Place {
             anchor: Anchor::BOTTOM,
             size: (osd::W as u32, osd::H as u32),
             excl: 0,
-            margin: (0, 0, osd::BOTTOM_GAP as i32, 0),
+            // Над панелью кнопок: она exclusive -1 и зону не резервирует.
+            margin: (0, 0, (GEST_H + osd::BOTTOM_GAP) as i32, 0),
             pass: true,
         },
         Kind::Popup => Place {

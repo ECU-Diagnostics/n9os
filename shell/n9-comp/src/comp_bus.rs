@@ -17,6 +17,7 @@ enum Cmd {
     Show(bool),
     Toggle,
     Quiet(Vec<i32>),
+    ToggleKeyboard,
 }
 
 struct Comp1 {
@@ -31,6 +32,10 @@ impl Comp1 {
     }
     fn toggle_overview(&self) {
         let _ = self.tx.send(Cmd::Toggle);
+    }
+    /// Кнопка панели оболочки: спрятать экранную клавиатуру, повторно — вернуть.
+    fn toggle_keyboard(&self) {
+        let _ = self.tx.send(Cmd::ToggleKeyboard);
     }
     /// n9-appd: полный список PID клиентов, которых заморожены или будут заморожены. Им не шлются
     /// frame callbacks, presentation feedback и configure (переполнение сокета = отключение клиента).
@@ -59,6 +64,7 @@ pub fn install(handle: &LoopHandle<'static, N9State>) {
                 }
                 Cmd::Show(show) => crate::shell::overview_show(state, show),
                 Cmd::Toggle => crate::shell::overview_toggle(state),
+                Cmd::ToggleKeyboard => crate::input::toggle_input_method(state),
             }
         }
     });

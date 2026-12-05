@@ -58,6 +58,34 @@ impl TextInputActivation for N9State {
     }
 }
 
+thread_local! {
+    /// Поле, у которого кнопка панели спрятала клавиатуру: повторное нажатие вернёт ей фокус.
+    static HIDDEN_FOCUS: std::cell::RefCell<Option<WlSurface>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Кнопка «Клавиатура» на панели оболочки — переключатель.
+/// Клавиатура открыта — спрятать и запомнить поле. Спрятана кнопкой, а фокус с тех пор
+/// никуда не ушёл — вернуть фокус полю: приложение снова включит text-input, клавиатура
+/// выедет (касание кнопки — тап, проверка тапа в n9-keyboard пропустит).
+pub fn toggle_input_method(state: &mut N9State) {
+    use smithay::reexports::wayland_server::Resource;
+    let focus = state.seat.get_keyboard().and_then(|k| k.current_focus());
+    if dismiss_input_method(state) {
+        HIDDEN_FOCUS.with(|h| *h.borrow_mut() = focus.filter(|s| s.is_alive()));
+        return;
+    }
+    let saved = HIDDEN_FOCUS.with(|h| h.borrow_mut().take());
+    let Some(surface) = saved.filter(|s| s.is_alive()) else { return };
+    if focus.is_some() {
+        // Пользователь уже тапнул в другое место: туда не вмешиваемся.
+        return;
+    }
+    if let Some(keyboard) = state.seat.get_keyboard() {
+        keyboard.set_focus(state, Some(surface), SERIAL_COUNTER.next_serial());
+        state.needs_redraw = true;
+    }
+}
+
 /// Hide the on-screen keyboard.
 ///
 /// True when text-input was active, a v1 context is open, or an input-method popup was mapped.

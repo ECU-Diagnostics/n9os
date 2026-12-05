@@ -1253,6 +1253,9 @@ pub(crate) struct NavGesture {
     /// Палец лёг на экранную клавиатуру (layer `n9-keyboard` или её всплывашку).
     /// Над ней «Назад» работает и без окна, вдоль нижнего края — пробел (курсор).
     over_ime: bool,
+    /// Системные жесты с краёв. С 05.12 по умолчанию выключены: навигация — кнопками
+    /// панели оболочки (n9-gesture). Включить обратно: N9_GESTURES=1.
+    enabled: bool,
     /// Касание ушло клиенту (Pass), но жест ещё можно взять, если палец явно пошёл
     /// вверх/внутрь (см. NAV_RECLASS_*). Клиенту при этом уйдёт cancel.
     reclass: bool,
@@ -1276,6 +1279,7 @@ impl NavGesture {
             stolen: false,
             app_shown: true,
             over_ime: false,
+            enabled: false,
             reclass: false,
             back_peak: 0.0,
             client_dirty: false,
@@ -1289,6 +1293,7 @@ impl NavGesture {
         gesture.width = width.max(1.0);
         gesture.height = height.max(1.0);
         gesture.locked = locked;
+        gesture.enabled = true;
         gesture
     }
 
@@ -1546,7 +1551,7 @@ impl NavGesture {
     }
 
     fn in_zone(&self, x: f64, y: f64) -> bool {
-        y >= self.height - NAV_BOTTOM || x <= NAV_SIDE || x >= self.width - NAV_SIDE
+        self.enabled && (y >= self.height - NAV_BOTTOM || x <= NAV_SIDE || x >= self.width - NAV_SIDE)
     }
 
     fn classify(&mut self, dx: f64, dy: f64) -> NavKind {
@@ -1712,6 +1717,7 @@ fn nav_pointer_down(state: &N9State, slot: i32, pos: Point<f64, Logical>, time_m
     let app_shown = shell::overview_gesture_target(state);
     let mut gesture = nav_guard();
     gesture.set_screen(w, h, locked);
+    gesture.enabled = gestures_enabled();
     if gesture.fingers.is_empty() {
         gesture.app_shown = app_shown;
         gesture.over_ime = ime;
@@ -1719,6 +1725,15 @@ fn nav_pointer_down(state: &N9State, slot: i32, pos: Point<f64, Logical>, time_m
     let step = gesture.on_down(slot, x, y, time_ms);
     account_step(&mut gesture, &step);
     step
+}
+
+/// Жесты с краёв включаются только переменной N9_GESTURES=1 (в тестах всегда включены).
+fn gestures_enabled() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("N9_GESTURES").is_ok_and(|v| v == "1"))
 }
 
 fn nav_pointer_motion(state: &N9State, slot: i32, pos: Point<f64, Logical>, time_ms: u32) -> NavStep {

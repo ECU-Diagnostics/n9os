@@ -48,6 +48,19 @@ unfinished or unconfirmed. Some code comments and UI strings are in Russian.
 - **Camera:** one raw frame from the rear sensor (25 Oct 2026); a usable camera was not achieved.
 - **Suspend does not reach deep sleep** - see [docs/sleep-and-power.md](docs/sleep-and-power.md).
 
+## Shell update (5 Dec 2026)
+
+- **Button navigation bar instead of edge gestures.** Gestures were unreliable on this panel, so the bottom bar now has
+  three buttons - Recents, Home, Close (closes the active app; calls and alarms are protected) - and a narrow
+  hide/show-keyboard toggle at the right edge. Edge gestures in the compositor are off by default (`N9_GESTURES=1`
+  turns them back on).
+- **App launch feedback.** A splash with the app icon is shown until the first window appears (8 s at most).
+- **Less memory.** The hidden notification shade releases its GPU buffers after 20 s; the compositor-driven Recents
+  view no longer spawns a duplicate client. Measured on the phone: about 980 MB used in the N9OS session versus
+  about 1.6 GB in Plasma Mobile on the same system.
+- Known issue: the shell can occasionally hang at start-up while waiting for another session service; restarting
+  `n9-shell` fixes it, a proper timeout is being added.
+
 ## Screenshots of the Rust shell (prototype)
 
 Captured during development with sample content; strings are partly Russian.

@@ -733,6 +733,8 @@ pub enum CompCmd {
     Show(bool),
     /// ToggleOverview: открыты ли задачи, знает только композитор.
     Toggle,
+    /// ToggleKeyboard: спрятать экранную клавиатуру, повторно — вернуть (кнопка панели).
+    ToggleKeyboard,
 }
 
 /// Один рабочий поток на команды задачам композитора: вызовы уходят строго в
@@ -782,6 +784,7 @@ pub fn comp_overview(cmd: CompCmd) -> bool {
     let res = match cmd {
         CompCmd::Show(show) => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ShowOverview", &(show,)),
         CompCmd::Toggle => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ToggleOverview", &()),
+        CompCmd::ToggleKeyboard => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ToggleKeyboard", &()),
     };
     match res {
         Ok(_) => true,

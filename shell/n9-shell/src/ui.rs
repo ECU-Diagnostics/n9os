@@ -75,7 +75,8 @@ mod desk_host;
 
 pub const SLOP: f32 = 8.0;
 pub const BAR_H: f32 = 30.0;
-pub const GEST_H: f32 = 20.0;
+/// Высота нижней панели кнопок (была полоска жестов 20 dp).
+pub const GEST_H: f32 = 48.0;
 /// Диагональ короче этого пути (dp) с осями ближе AMBIG_RATIO не решаем: ждём явной оси.
 const AMBIG_DIST: f32 = 16.0;
 /// Во сколько раз одна ось должна превосходить другую, чтобы направление считалось ясным.
@@ -108,6 +109,8 @@ pub const POP_H: f32 = 96.0;
 const POP_SHOW_MS: u64 = 4000;
 /// Сколько ждать окна после запуска, прежде чем повторный тап запустит второй экземпляр.
 const LAUNCH_GUARD: Duration = Duration::from_secs(8);
+/// Заставка запуска живёт не дольше: окно могло открыться без новой активации.
+const SPLASH_MAX: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Src {
@@ -241,6 +244,8 @@ pub enum Action {
     MinimizeAll,
     ActivateTop(usize),
     CloseTop(usize),
+    /// Кнопка «Закрыть» панели: закрыть активное окно приложения.
+    CloseActive,
     /// true — экран задач открыт: снять миниатюры окон; false — закрыт: оборвать и забыть.
     CaptureThumbs(bool),
     /// Задачи композитора (org.n9.Comp1.ShowOverview / ToggleOverview).
@@ -267,6 +272,11 @@ pub struct Notif {
 /// «Домой» сворачивает окно? Нет — уже свёрнутое (лишний запрос рвёт анимацию
 /// ухода домой в композиторе) и окно звонка/будильника: в «Задачах» их нет,
 /// свёрнутое не вернуть (B1). Список — как LOCK_ALLOWED_APP_IDS композитора.
+/// Окно, которое кнопка «Закрыть» может закрыть: не свёрнуто, не скрыто, не звонок и не будильник.
+pub fn close_takes(top: &Top) -> bool {
+    minimize_all_takes(top) && !top.hidden
+}
+
 pub fn minimize_all_takes(top: &Top) -> bool {
     !top.minimized && !matches!(top.app_id.as_str(), "n9-callui" | "n9-alarm")
 }
@@ -461,6 +471,8 @@ pub struct Shell {
     pub apps_gen: u32,
     /// Запуск ушёл, окна ещё нет: повторные тапы по тому же значку не плодят процессы (было 7 kweather за 6 с).
     launch_pending: Option<(String, Instant)>,
+    /// Заставка запуска: приложение (индекс), начало, самая свежая активация и число окон на момент запуска.
+    pub splash: Option<(usize, Instant, u64, usize)>,
 }
 
 /// События ввода от text-input-v3 (экранная клавиатура).
@@ -563,6 +575,7 @@ impl Shell {
             apps_gen: 0,
             rscroll_sp: None,
             launch_pending: None,
+            splash: None,
         }
     }
 
@@ -680,7 +693,7 @@ impl Shell {
     /// Какие поверхности требуют продолжения анимации.
     pub fn anim_mask(&self) -> u32 {
         let mut m = 0;
-        if self.page_tw.is_some() || self.launch.is_some() {
+        if self.page_tw.is_some() || self.launch.is_some() || self.splash.is_some() {
             m |= D_HOME;
         }
         if self.shade_tw.is_some() || self.card_back.is_some() || self.power_tw.is_some() {
@@ -764,6 +777,14 @@ impl Shell {
                 }
             }
         }
+        if let Some((_, start, seq0, n0)) = self.splash {
+            // Окно появилось (новое или свежая активация) или вышел срок — заставку снять.
+            let shown = self.tops.iter().any(|t| !t.minimized && !t.hidden && (t.seq > seq0)) || self.tops.len() > n0;
+            if shown || now.saturating_duration_since(start) > SPLASH_MAX {
+                self.splash = None;
+                self.dirty |= D_HOME;
+            }
+        }
         let launch_done = self.launch.as_ref().is_some_and(|a| a.done(now));
         if self.launch.is_some() {
             self.dirty |= D_HOME;
@@ -773,6 +794,8 @@ impl Shell {
                 if let Some(app) = self.apps.get(a.app) {
                     self.launch_app_id = Some(app.id.clone());
                     self.launch_pending = Some((app.id.clone(), now));
+                    let seq0 = self.tops.iter().map(|t| t.seq).max().unwrap_or(0);
+                    self.splash = Some((a.app, now, seq0, self.tops.len()));
                     self.actions.push(Action::Launch(app.exec.clone()));
                 }
             }
@@ -1122,6 +1145,11 @@ impl Shell {
     }
 
     /// Повторный вызов при уже открытых задачах закрывает их. На блокировке — ничего.
+    /// Есть окно для кнопки «Закрыть».
+    pub fn closable(&self) -> bool {
+        self.tops.iter().any(close_takes)
+    }
+
     pub fn toggle_recents(&mut self) {
         match nav::recents(&self.nav_snap()) {
             // Свой слой закрыт, а открыты ли задачи композитора — знает только он.
@@ -1164,6 +1192,10 @@ impl Shell {
 
     pub fn touch_down(&mut self, src: Src, id: i32, lx: f32, ly: f32, now: Instant, app_open: bool) {
         let (x, y) = (lx, ly + self.origin(src));
+        if src == Src::Home && self.splash.take().is_some() {
+            // Касание стола во время заставки: снять её, касание идёт дальше как обычно.
+            self.dirty |= D_HOME;
+        }
         if self.desk_wants(src) {
             self.desk.pointer_down(id, x, y, now, self.screen);
             self.flush_desk();
@@ -1197,6 +1229,7 @@ impl Shell {
         let mut mode = Mode::Pending;
         if src == Src::Gest {
             mode = Mode::Gest;
+            self.dirty |= D_GEST;
         }
         if src == Src::Shade && self.power_t < 0.5 {
             match act {
@@ -1367,7 +1400,7 @@ impl Shell {
                     t.mode = if decided == Mode::Pending && axis_foreign(dx, dy, wrong_v) { Mode::Dead } else { decided };
                 }
             }
-            Mode::Gest => {}
+            Mode::Gest => self.dirty |= D_GEST,
             _ => {}
         }
         match t.mode {
@@ -1584,12 +1617,17 @@ impl Shell {
                 self.dirty |= D_HOME;
             }
             Mode::Gest => {
-                let still = now.saturating_duration_since(t.last_move).as_millis();
-                match gest::end_gesture(t.app_open, self.recents, dx, dy, vy, still, self.has_tops) {
-                    gest::End::Back => self.actions.push(Action::Back),
-                    gest::End::Home => self.go_home(),
-                    gest::End::Recents => self.open_recents(),
+                self.dirty |= D_GEST;
+                // Палец увели с панели вверх — это не нажатие.
+                let left_bar = t.y < self.screen.1 - GEST_H - SLOP;
+                let end = if left_bar { gest::End::None } else { gest::end_tap(self.screen.0, t.x0, t.x, self.recents, t.app_open) };
+                match end {
+                    gest::End::Home => self.super_home(),
+                    // Переключатель: задачи композитора открыты — закрыть (знает только он).
+                    gest::End::Recents => self.toggle_recents(),
                     gest::End::CloseRecents => self.close_recents(),
+                    gest::End::CloseApp => self.actions.push(Action::CloseActive),
+                    gest::End::HideKeyboard => self.actions.push(Action::CompOverview(tasks::CompCmd::ToggleKeyboard)),
                     gest::End::None => {}
                 }
             }
@@ -1922,8 +1960,12 @@ impl Shell {
     }
 
     pub fn draw_gest(&mut self, cv: &mut Cv) {
-        let hot = self.touch.as_ref().map(|t| t.src == Src::Gest).unwrap_or(false);
-        gest::draw(cv, hot);
+        let pressed = self
+            .touch
+            .as_ref()
+            .filter(|t| t.src == Src::Gest)
+            .and_then(|t| gest::button_at(self.screen.0, t.x0).filter(|b| gest::button_at(self.screen.0, t.x) == Some(*b)));
+        gest::draw(cv, pressed, self.closable());
     }
 
     /// Heads-up карточка в поверхности w × POP_H.
@@ -2143,7 +2185,7 @@ fn hash(s: &str) -> u32 {
 const LETTER_BG: [Rgb; 6] = [[0xa8, 0xc7, 0xfa], [0xc2, 0xe7, 0xff], [0xb7, 0xf0, 0xc5], [0xff, 0xd8, 0xe4], [0xff, 0xe0, 0xb2], [0xe0, 0xc2, 0xff]];
 
 /// Значок приложения в круглой тональной подложке. `scale` — отклик нажатия и анимация запуска.
-fn draw_app_s(cv: &mut Cv, r: &mut Res, app: &App, cx: f32, cy: f32, d: f32, pressed: bool, alpha: f32, scale: f32) {
+pub(crate) fn draw_app_s(cv: &mut Cv, r: &mut Res, app: &App, cx: f32, cy: f32, d: f32, pressed: bool, alpha: f32, scale: f32) {
     let d = d * scale.clamp(0.5, 2.4);
     let rad = d / 2.0;
     if let Some(ip) = r.icons.path(&app.icon) {
@@ -2383,6 +2425,28 @@ mod tests {
     }
 
     #[test]
+    fn splash_until_window_or_timeout() {
+        let mut s = Shell::new(vec![one_app("kalk", "kalk", "Калькулятор")], &Config::default());
+        let t0 = Instant::now();
+        s.launch_app(0);
+        s.update(t0 + Duration::from_millis(300));
+        assert!(s.splash.is_some(), "после запуска — заставка");
+        assert!(s.anim_mask() & D_HOME != 0, "заставка анимируется");
+        s.update(t0 + Duration::from_millis(1000));
+        assert!(s.splash.is_some(), "окна ещё нет");
+        s.tops.push(Top { id: 1, seq: 1, app_id: "kalk".into(), activated: true, ..Default::default() });
+        s.update(t0 + Duration::from_millis(1500));
+        assert!(s.splash.is_none(), "окно появилось — заставки нет");
+        // Окно так и не появилось: снимается по сроку.
+        let mut s = Shell::new(vec![one_app("kalk", "kalk", "Калькулятор")], &Config::default());
+        s.launch_app(0);
+        s.update(t0 + Duration::from_millis(300));
+        assert!(s.splash.is_some());
+        s.update(t0 + Duration::from_millis(300) + SPLASH_MAX + Duration::from_millis(10));
+        assert!(s.splash.is_none());
+    }
+
+    #[test]
     fn launch_anim_then_action_with_app_id() {
         let mut s = Shell::new(vec![one_app("kalk", "kalk", "Калькулятор")], &Config::default());
         s.launch_app(0);
@@ -2433,12 +2497,22 @@ mod tests {
     }
 
     #[test]
-    fn gesture_back_when_app_open() {
+    fn nav_buttons_close_and_home() {
         let (mut s, t0) = (shell(), Instant::now());
-        s.touch_down(Src::Gest, 0, 40.0, 10.0, t0, true);
-        s.touch_move(0, 160.0, 12.0, ms(t0, 40));
-        s.touch_up(0, ms(t0, 80));
-        assert!(s.take_actions().iter().any(|a| matches!(a, Action::Back)));
+        let w = s.screen.0;
+        // «Закрыть» при открытом окне.
+        s.touch_down(Src::Gest, 0, w - 90.0, 20.0, t0, true);
+        s.touch_up(0, ms(t0, 60));
+        assert!(s.take_actions().iter().any(|a| matches!(a, Action::CloseActive)));
+        // Уехал с «Закрыть» на «Домой» — ничего.
+        s.touch_down(Src::Gest, 0, w - 90.0, 20.0, ms(t0, 200), true);
+        s.touch_move(0, w / 2.0, 20.0, ms(t0, 240));
+        s.touch_up(0, ms(t0, 260));
+        assert!(!s.take_actions().iter().any(|a| matches!(a, Action::CloseActive | Action::Back)));
+        // «Домой».
+        s.touch_down(Src::Gest, 0, w / 2.0, 20.0, ms(t0, 400), true);
+        s.touch_up(0, ms(t0, 450));
+        assert!(s.take_actions().iter().any(|a| matches!(a, Action::MinimizeAll | Action::ShowDesktop(true))));
     }
 
     #[test]

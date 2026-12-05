@@ -16,6 +16,7 @@ pub use events::paint_nav_hint;
 pub(crate) use events::shell_home;
 pub use libinput_filter::open_libinput;
 pub use text::dismiss_input_method;
+pub use text::toggle_input_method;
 pub use text::im_popup_surfaces;
 
 use smithay::{

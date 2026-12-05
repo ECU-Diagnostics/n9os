@@ -123,10 +123,10 @@ fn strip_ids(state: &N9State) -> Vec<u64> {
 }
 
 /// Слои оболочки, которые рисуются поверх задач и получают касания над ними:
-/// статус-бар, шторка, OSD и всплывающее уведомление (`n9-popup`).
+/// статус-бар, шторка, OSD, всплывающее уведомление (`n9-popup`) и панель кнопок (`n9-gesture`).
 /// Остальные Top/Overlay (клавиатура, меню, запасной слой задач) — под задачами.
 pub(super) fn layer_above_overview(namespace: &str) -> bool {
-    matches!(namespace, "n9-bar" | "n9-shade" | "n9-osd" | "n9-popup")
+    matches!(namespace, "n9-bar" | "n9-shade" | "n9-osd" | "n9-popup" | "n9-gesture")
 }
 
 /// Под пальцем то, что нарисовано поверх задач: шторка, статус-бар, OSD, звонок.
@@ -756,10 +756,10 @@ mod tests {
 
     #[test]
     fn popup_layer_is_above_overview() {
-        for ns in ["n9-bar", "n9-shade", "n9-osd", "n9-popup"] {
+        for ns in ["n9-bar", "n9-shade", "n9-osd", "n9-popup", "n9-gesture"] {
             assert!(layer_above_overview(ns), "{ns}");
         }
-        for ns in ["n9-home", "n9-recents", "n9-gesture", "n9-keyboard"] {
+        for ns in ["n9-home", "n9-recents", "n9-keyboard"] {
             assert!(!layer_above_overview(ns), "{ns}");
         }
     }

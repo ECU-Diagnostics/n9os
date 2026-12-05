@@ -103,6 +103,7 @@ pub fn draw(sh: &mut super::Shell, cv: &mut Cv) {
             sh.hits_home.push(super::Hit { x: hit[0], y: hit[1], w: hit[2], h: hit[3], act: super::Act::Page(i) });
         }
     }
+    draw_splash(sh, cv, w, h);
     if modal {
         let super::Shell { r, apps, menu, about, screen, hits_home, .. } = sh;
         super::home_menu::draw(cv, r, apps, menu.as_ref(), *about, *screen, hits_home);
@@ -131,4 +132,19 @@ fn paint_wall(sh: &mut super::Shell, cv: &mut Cv, w: f32, h: f32) {
         sh.wall = None;
         sh.wall_gpu = Some(sz);
     }
+}
+
+/// Заставка запуска: притемнение, крупная иконка и вращающаяся дуга, пока окно приложения не появилось.
+fn draw_splash(sh: &mut super::Shell, cv: &mut Cv, w: f32, h: f32) {
+    let Some((ai, start, _, _)) = sh.splash else { return };
+    let Some(app) = sh.apps.get(ai).cloned() else { return };
+    let t = start.elapsed().as_secs_f32();
+    let k = (t / 0.18).min(1.0);
+    let ease = 1.0 - (1.0 - k) * (1.0 - k);
+    cv.rect(0.0, 0.0, w, h, [0, 0, 0], 0.55 * ease);
+    let (cx, cy) = (w / 2.0, h * 0.42);
+    super::draw_app_s(cv, &mut sh.r, &app, cx, cy, 88.0, false, ease, 0.8 + 0.2 * ease);
+    cv.caption(&mut sh.r.fonts.reg, cx, cy + 58.0, w - 48.0, &app.name, [0xff, 0xff, 0xff], ease, false);
+    let a0 = t * 5.0;
+    cv.arc(cx, cy + 118.0, 14.0, 3.0, a0, 1.6, [0xff, 0xff, 0xff], 0.85 * ease);
 }
