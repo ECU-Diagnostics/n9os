@@ -1,5 +1,7 @@
 // КОНТРАКТ: tiles, on_tap, poll.
-// Плитки: тёмный режим (ord 8), ночной цвет (9), не беспокоить (10).
+// Плитки: тёмный режим (ord 8), ночной цвет (9), не беспокоить (10), масштаб (18).
+// Масштаб: по кругу 2.75 «крупно» → 2.25 «средне» → 1.75 «мелко» (как плитка KDE). Применяет n9-comp
+// на лету (Comp1.SetScale); запоминается в ~/.config/n9/scale и N9_SCALE в ~/.config/n9-session.env (вход).
 // Заголовок ночи — «Ночной цвет»: «Ночная цветовая схема» обрезается на плитке.
 // Тема пишется в ~/.config/n9/theme (строка `dark = true` или `dark = false`). Шторка читает shell.look.dark.
 // Ночной цвет — предпочтение night=1/0. Применить гамму может только n9-comp (заявка L9), здесь не выдумывать протокол.
@@ -7,10 +9,67 @@
 use super::shade::{self, TileSpec};
 use super::{Action, Shell, Tile};
 
-#[derive(Default)]
 pub(super) struct State {
     pub dark: bool,
     pub night: bool,
+    /// Масштаб в 120-х долях (330 = 2.75).
+    pub scale: u32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { dark: false, night: false, scale: 330 }
+    }
+}
+
+/// Ряд масштабов плитки, 120-е доли: крупно, средне, мелко.
+const SCALES: [u32; 3] = [330, 270, 210];
+
+fn scale_name(q: u32) -> String {
+    match q {
+        330 => "Крупно".into(),
+        270 => "Средне".into(),
+        210 => "Мелко".into(),
+        _ => format!("{:.2}", q as f64 / 120.0),
+    }
+}
+
+fn next_scale(q: u32) -> u32 {
+    match SCALES.iter().position(|&s| s == q) {
+        Some(i) => SCALES[(i + 1) % SCALES.len()],
+        None => SCALES[0],
+    }
+}
+
+/// `~/.config/n9/scale` («2.25»); нет файла или мусор — 2.75.
+fn read_scale() -> u32 {
+    crate::sys::read_pref("scale")
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (1.0..=4.0).contains(v))
+        .map(|v| (v * 120.0).round() as u32)
+        .unwrap_or(330)
+}
+
+/// Строка N9_SCALE в файле окружения сессии: заменить или дописать, остальное не трогать.
+fn with_scale_env(body: &str, value: &str) -> String {
+    let mut out: Vec<String> = body.lines().filter(|l| !l.trim_start().starts_with("N9_SCALE=")).map(String::from).collect();
+    out.push(format!("N9_SCALE={value}"));
+    out.join("\n") + "\n"
+}
+
+fn save_scale(q: u32) {
+    let v = format!("{:.2}", q as f64 / 120.0);
+    let _ = crate::sys::write_pref("scale", &format!("{v}\n"));
+    if cfg!(test) {
+        return;
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        let p = std::path::Path::new(&h).join(".config/n9-session.env");
+        let body = std::fs::read_to_string(&p).unwrap_or_default();
+        let _ = std::fs::write(&p, with_scale_env(&body, &v));
+    }
 }
 
 fn on_off(on: bool) -> String {
@@ -56,6 +115,7 @@ pub(super) fn tiles(shell: &Shell) -> Vec<TileSpec> {
             shell.st.dnd,
             true,
         ),
+        shade::spec(18, Tile::Scale, "zoom-fit-best", "Масштаб", scale_name(shell.look.scale), shell.look.scale != 330, true),
     ]
 }
 
@@ -69,6 +129,13 @@ pub(super) fn on_tap(shell: &mut Shell, id: Tile) -> bool {
         Tile::Night => {
             shell.look.night = !shell.look.night;
             let _ = crate::sys::write_pref("night", if shell.look.night { "1\n" } else { "0\n" });
+            true
+        }
+        Tile::Scale => {
+            let q = next_scale(shell.look.scale);
+            shell.look.scale = q;
+            save_scale(q);
+            shell.actions.push(Action::CompOverview(super::tasks::CompCmd::SetScale(q)));
             true
         }
         Tile::Dnd => {
@@ -86,9 +153,11 @@ pub(super) fn on_tap(shell: &mut Shell, id: Tile) -> bool {
 pub(super) fn poll(shell: &mut Shell) -> bool {
     let dark = theme_is_dark(&crate::sys::read_pref("theme"));
     let night = crate::sys::pref_flag("night");
-    let mut changed = dark != shell.look.dark || night != shell.look.night;
+    let scale = read_scale();
+    let mut changed = dark != shell.look.dark || night != shell.look.night || scale != shell.look.scale;
     shell.look.dark = dark;
     shell.look.night = night;
+    shell.look.scale = scale;
     if shell.st.dnd != shell.dnd {
         shell.dnd = shell.st.dnd;
         changed = true;
@@ -99,7 +168,18 @@ pub(super) fn poll(shell: &mut Shell) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{Action, Shell, Tile};
-    use super::{on_tap, poll, theme_is_dark, tiles};
+    use super::{next_scale, on_tap, poll, scale_name, theme_is_dark, tiles, with_scale_env};
+
+    #[test]
+    fn scale_cycles_like_kde_and_env_line_replaced() {
+        assert_eq!(next_scale(330), 270);
+        assert_eq!(next_scale(270), 210);
+        assert_eq!(next_scale(210), 330);
+        assert_eq!(next_scale(300), 330, "чужое значение — к «крупно»");
+        assert_eq!(scale_name(270), "Средне");
+        assert_eq!(with_scale_env("A=1\nN9_SCALE=2.75\nB=2\n", "2.25"), "A=1\nB=2\nN9_SCALE=2.25\n");
+        assert_eq!(with_scale_env("", "1.75"), "N9_SCALE=1.75\n");
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, ()> {
         static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -189,8 +269,9 @@ mod tests {
         let _g = PrefGuard::enter("persist");
         let mut s = shell();
         let ts = tiles(&s);
-        assert_eq!(ts.iter().map(|t| t.ord).collect::<Vec<_>>(), [8, 9, 10]);
-        assert!(ts.iter().all(|t| t.sub == "Выкл" && !t.on));
+        assert_eq!(ts.iter().map(|t| t.ord).collect::<Vec<_>>(), [8, 9, 10, 18]);
+        assert!(ts.iter().take(3).all(|t| t.sub == "Выкл" && !t.on));
+        assert_eq!((ts[3].sub.as_str(), ts[3].on), ("Крупно", false));
 
         assert!(on_tap(&mut s, Tile::Theme));
         assert!(s.look.dark);
@@ -204,7 +285,13 @@ mod tests {
         assert!(on_tap(&mut s, Tile::Dnd));
         assert!(s.st.dnd && s.dnd);
         assert!(matches!(s.take_actions().last(), Some(Action::SetDnd(true))));
-        assert!(tiles(&s).iter().all(|t| t.sub == "Вкл" && t.on));
+        assert!(tiles(&s).iter().filter(|t| t.id != Tile::Scale).all(|t| t.sub == "Вкл" && t.on));
+
+        assert!(on_tap(&mut s, Tile::Scale));
+        assert_eq!(s.look.scale, 270);
+        assert_eq!(crate::sys::read_pref("scale").trim(), "2.25");
+        assert!(matches!(s.take_actions().last(), Some(Action::CompOverview(super::super::tasks::CompCmd::SetScale(270)))));
+        assert!(!poll(&mut s), "масштаб из файла совпал с плиткой");
 
         assert!(on_tap(&mut s, Tile::Theme));
         assert!(!s.look.dark);

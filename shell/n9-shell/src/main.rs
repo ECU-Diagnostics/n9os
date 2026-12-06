@@ -253,6 +253,8 @@ struct Wm {
     /// Счётчик для Top.id и Top.seq.
     top_ctr: u64,
     fast: Arc<AtomicBool>,
+    /// Будит поток статуса при смене шторки и экрана (он спит без тайм-аута).
+    status_nudge: sys::StatusNudge,
     qh: QueueHandle<Wm>,
     conn_ok: bool,
     ti_mgr: Option<tim::ZwpTextInputManagerV3>,
@@ -851,7 +853,10 @@ impl Wm {
                         b.invoke(id, act)
                     }
                 }
-                Action::ShadeOpened(o) => self.fast.store(o, Ordering::Relaxed),
+                Action::ShadeOpened(o) => {
+                    self.fast.store(o, Ordering::Relaxed);
+                    self.status_nudge.shade();
+                }
             }
         }
     }
@@ -1145,7 +1150,7 @@ fn main() {
     let comp_tx = {
         let (tx, wake) = (tx.clone(), wake.clone());
         ui::tasks::comp_worker(move |cmd| {
-            if cmd == ui::tasks::CompCmd::ToggleKeyboard {
+            if matches!(cmd, ui::tasks::CompCmd::ToggleKeyboard | ui::tasks::CompCmd::SetScale(_)) {
                 // К задачам отношения не имеет: запасной слой задач не открывать.
                 return;
             }
@@ -1157,10 +1162,11 @@ fn main() {
         })
     };
     let bus = dbus::start(tx, wake.clone());
+    ui::set_menu_wake(wake.clone());
 
     let fast = Arc::new(AtomicBool::new(false));
     let w2 = wake.clone();
-    let status = sys::start_poller(fast.clone(), move || w2());
+    let (status, status_nudge) = sys::start_poller(fast.clone(), move || w2());
 
     let home_layer = match std::env::var("N9_HOME_LAYER").as_deref() {
         Ok("bottom") => Layer::Bottom,
@@ -1169,6 +1175,7 @@ fn main() {
     ui::tile_text::init_font_scale_from_env();
     let cfg = apps::load_config();
     let mut shell = Shell::new(apps::load(&cfg), &cfg);
+    shell.restore_otg_at_start();
     shell.st = status.lock().unwrap().clone();
     let scale = std::env::var("N9_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(2.75);
     let mut gfx = Gfx::new().expect("шрифты");
@@ -1219,6 +1226,7 @@ fn main() {
         cap: thumbs::Capture::new(globals.bind(&qh, 1..=1, ()).ok(), globals.bind(&qh, 1..=1, ()).ok(), globals.bind(&qh, 1..=1, ()).ok()),
         top_ctr: 0,
         fast,
+        status_nudge,
         qh: qh.clone(),
         conn_ok: true,
         ti_mgr: globals.bind(&qh, 1..=1, ()).ok(),
@@ -1356,6 +1364,10 @@ fn main() {
             if fds[1].revents != 0 {
                 let mut buf = 0u64;
                 unsafe { libc::read(efd, &mut buf as *mut u64 as *mut _, 8) };
+                // eventfd будит и поток статуса (батарея, сеть): канал rx он не трогает, значит перечитать статус здесь.
+                wm.status_seen = false;
+                // и поток списков шторки: готовый список забрать сразу, а не следующим опросом
+                wm.shell.menu_loaded();
             }
             if wfd >= 0 && fds[2].revents != 0 {
                 wm.shell.desk_poll();
@@ -1585,9 +1597,16 @@ impl Dispatch<ZwlrOutputPowerV1, ()> for Wm {
     fn event(wm: &mut Self, _: &ZwlrOutputPowerV1, ev: zwlr_output_power_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match ev {
             zwlr_output_power_v1::Event::Mode { mode } => match mode {
-                wayland_client::WEnum::Value(zwlr_output_power_v1::Mode::Off) => wm.screen_on = false,
+                wayland_client::WEnum::Value(zwlr_output_power_v1::Mode::Off) => {
+                    if wm.screen_on {
+                        wm.status_nudge.screen(false);
+                    }
+                    wm.screen_on = false;
+                }
                 wayland_client::WEnum::Value(zwlr_output_power_v1::Mode::On) => {
                     if !wm.screen_on {
+                        // поток статуса спал без тайм-аута: сразу перечитать батарею и прочее
+                        wm.status_nudge.screen(true);
                         // DPMS мог не отдать frame callback: без сброса waiting второй буфер не создаём и UI замирает.
                         wm.screen_on = true;
                         for s in &mut wm.surfs {

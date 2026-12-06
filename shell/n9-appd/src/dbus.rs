@@ -19,6 +19,8 @@ pub enum Msg {
     Launch(String),
     Kill(String),
     Pressure,
+    /// Экран включился/погас (свойство `ScreenOn` у org.n9.Power1).
+    Screen(bool),
     Quit,
 }
 

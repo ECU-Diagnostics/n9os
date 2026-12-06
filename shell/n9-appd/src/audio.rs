@@ -36,26 +36,44 @@ fn pw_dump() -> Option<String> {
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-fn mpris_playing_pids(conn: &zbus::blocking::Connection) -> Vec<u32> {
+/// Потолок ответа плеера на `Get(PlaybackStatus)`. Замороженный процесс (cgroup.freeze) не
+/// отвечает вовсе, а dbus-broker ответ не ограничивает: без потолка главный цикл демона
+/// вставал навсегда (аудит 07.12, п. 3) — и разморозить приложение было уже некому.
+pub const MPRIS_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Отдельное соединение для опроса плееров: у основного соединения демона свой
+/// потолок не ставим, на нём висит интерфейс `org.n9.AppManager1` и SetQuiet.
+pub fn mpris_conn() -> Option<zbus::blocking::Connection> {
+    zbus::blocking::connection::Builder::session().ok()?.method_timeout(MPRIS_TIMEOUT).build().ok()
+}
+
+/// Спрашивать ли плеер: процесс в замороженном scope не ответит (и звук не играет),
+/// его пропускаем, не тратя потолок ожидания.
+fn mpris_should_ask(scope: Option<&str>, frozen: &BTreeSet<String>) -> bool {
+    !scope.is_some_and(|s| frozen.contains(s))
+}
+
+fn mpris_playing_pids(conn: &zbus::blocking::Connection, frozen: &BTreeSet<String>) -> Vec<u32> {
     let mut out = Vec::new();
     let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(conn) else { return out };
     let Ok(names) = dbus.list_names() else { return out };
     for n in names.iter().filter(|n| n.as_str().starts_with("org.mpris.MediaPlayer2.")) {
-        let Ok(p) = zbus::blocking::Proxy::new(conn, n.as_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player") else { continue };
-        let playing = p.get_property::<String>("PlaybackStatus").map(|s| s == "Playing").unwrap_or(false);
-        if !playing {
+        // PID отвечает сама шина, не плеер: безопасно и для замороженного.
+        let Ok(pid) = dbus.get_connection_unix_process_id(zbus::names::BusName::from(n.clone())) else { continue };
+        if !mpris_should_ask(scope_of_pid(pid).as_deref(), frozen) {
             continue;
         }
-        if let Ok(pid) = dbus.get_connection_unix_process_id(zbus::names::BusName::from(n.clone())) {
+        let Ok(p) = zbus::blocking::Proxy::new(conn, n.as_str(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player") else { continue };
+        if p.get_property::<String>("PlaybackStatus").is_ok_and(|s| s == "Playing") {
             out.push(pid);
         }
     }
     out
 }
 
-/// scope-юниты, играющие звук сейчас.
-pub fn playing_scopes(conn: Option<&zbus::blocking::Connection>) -> BTreeSet<String> {
-    let mut pids = conn.map(mpris_playing_pids).unwrap_or_default();
+/// scope-юниты, играющие звук сейчас. `frozen` — замороженные scope, их плееры не спрашиваем.
+pub fn playing_scopes(conn: Option<&zbus::blocking::Connection>, frozen: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut pids = conn.map(|c| mpris_playing_pids(c, frozen)).unwrap_or_default();
     if let Some(j) = pw_dump() {
         pids.extend(pw_stream_pids(&j));
     }
@@ -65,6 +83,15 @@ pub fn playing_scopes(conn: Option<&zbus::blocking::Connection>) -> BTreeSet<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frozen_player_is_not_asked() {
+        let frozen: BTreeSet<String> = ["app-mpv-1.scope".to_string()].into();
+        assert!(!mpris_should_ask(Some("app-mpv-1.scope"), &frozen));
+        assert!(mpris_should_ask(Some("app-firefox-2.scope"), &frozen));
+        // не в scope приложения (служба, чужой процесс): спрашиваем с потолком ожидания
+        assert!(mpris_should_ask(None, &frozen));
+    }
 
     #[test]
     fn pw_dump_parse() {

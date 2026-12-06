@@ -4,6 +4,10 @@
 // Строка подключает или отключает через spawn. Выключенное радио само не включается.
 // Пустой успешный поиск — «Нет сетей» / «Нет устройств». Сбой команды — err. Радио выкл — «Выключено», без списка.
 // poll при закрытом меню и при N9_DUMP внешние команды не вызывает.
+// nmcli и bluetoothctl идут в потоке «n9-qsmenu» под `timeout` (аудит 07.12, п. 11): раньше они
+// шли синхронно в UI-потоке каждые 3 с, и зависший bluetoothd вешал оболочку целиком.
+// Главный поток ждёт список не дольше LOAD_WAIT; не успел — поток по готовности будит цикл (`take_loaded`).
+use super::mpris::Worker;
 use super::shade;
 use super::{qs_dev, qs_net, Act, Hit, Shell, Tile};
 use crate::draw::*;
@@ -38,6 +42,10 @@ const HEADER_H: f32 = 56.0;
 const BACK_W: f32 = 96.0;
 const TOG_W: f32 = 64.0;
 const PAD_X: f32 = 12.0;
+/// Потолок одной команды (секунды, для `timeout`).
+const CMD_TIMEOUT_S: &str = "3";
+/// Сколько UI-поток ждёт список за один опрос.
+const LOAD_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 
 pub(super) fn is_open(st: &State) -> bool {
     st.kind != Kind::None
@@ -338,15 +346,99 @@ fn settle(shell: &mut Shell) {
 }
 
 fn refresh(shell: &mut Shell) {
+    // «Загрузка…» снимает `apply_loaded`, когда список из фона готов.
     match shell.qmenu.kind {
         Kind::Wifi => load_wifi(shell),
         Kind::Bt => load_bt(shell),
         Kind::None => {}
     }
-    if radio_on(shell, shell.qmenu.kind) {
-        shell.qmenu.loading = false;
-    }
     settle(shell);
+}
+
+/// Итог загрузки списка в рабочем потоке; `kind` — для какого меню (могли успеть переключить).
+type Loaded = (Kind, Result<Vec<Row>, String>);
+
+/// Чем будить главный цикл, когда список готов (тот же eventfd, что у других потоков).
+static WAKE: std::sync::OnceLock<crate::dbus::Wake> = std::sync::OnceLock::new();
+
+pub(super) fn set_wake(wake: crate::dbus::Wake) {
+    let _ = WAKE.set(wake);
+}
+
+fn loader() -> Option<&'static Worker<Kind, Loaded>> {
+    static W: std::sync::OnceLock<Option<Worker<Kind, Loaded>>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        Worker::start_notify(
+            "n9-qsmenu",
+            |kind| (kind, load_rows(kind)),
+            || {
+                if let Some(w) = WAKE.get() {
+                    w()
+                }
+            },
+        )
+    })
+    .as_ref()
+}
+
+/// Главный цикл проснулся: забрать список, не уложившийся в LOAD_WAIT, без нового запроса.
+/// Возвращает, применён ли ответ.
+pub(super) fn take_loaded(shell: &mut Shell) -> bool {
+    if !is_open(&shell.qmenu) || std::env::var_os("N9_DUMP").is_some() {
+        return false;
+    }
+    let Some(done) = loader().and_then(|w| w.take()) else { return false };
+    let applied = apply_loaded(shell, done);
+    if applied {
+        settle(shell);
+    }
+    applied
+}
+
+/// Список для меню. Только рабочий поток: внешние команды.
+fn load_rows(kind: Kind) -> Result<Vec<Row>, String> {
+    match kind {
+        Kind::Wifi => parse_wifi(&run_cmd("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "--rescan", "no"])?),
+        Kind::Bt => {
+            let text = run_cmd("bluetoothctl", &["devices"])?;
+            // Сбой списка «Connected» не прячет известные устройства: просто никто не помечен.
+            let connected = run_cmd("bluetoothctl", &["devices", "Connected"]).unwrap_or_default();
+            Ok(parse_bt(&text, &connected))
+        }
+        Kind::None => Ok(Vec::new()),
+    }
+}
+
+/// Запросить список в фоне и применить готовый. Не готов — строки и «Загрузка…» как были.
+fn load(shell: &mut Shell, kind: Kind) {
+    if std::env::var_os("N9_DUMP").is_some() {
+        // кадр без опроса: прежнее поведение run_cmd
+        apply_loaded(shell, (kind, Err("кадр без опроса".into())));
+        return;
+    }
+    if let Some(done) = loader().and_then(|w| w.poll(kind, LOAD_WAIT)) {
+        apply_loaded(shell, done);
+    }
+}
+
+/// Готовый список в состояние меню. Ответ для другого меню (переключили) — отбросить.
+/// Возвращает, применён ли ответ.
+fn apply_loaded(shell: &mut Shell, (kind, res): Loaded) -> bool {
+    if kind != shell.qmenu.kind {
+        return false;
+    }
+    match res {
+        Ok(rows) => {
+            shell.qmenu.err.clear();
+            shell.qmenu.rows = rows;
+        }
+        Err(e) => {
+            shell.qmenu.err = e;
+            shell.qmenu.rows.clear();
+        }
+    }
+    shell.qmenu.loading = false;
+    true
 }
 
 fn load_wifi(shell: &mut Shell) {
@@ -356,22 +448,7 @@ fn load_wifi(shell: &mut Shell) {
         shell.qmenu.loading = false;
         return;
     }
-    match run_cmd("nmcli", &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "--rescan", "no"]) {
-        Ok(text) => match parse_wifi(&text) {
-            Ok(rows) => {
-                shell.qmenu.err.clear();
-                shell.qmenu.rows = rows;
-            }
-            Err(e) => {
-                shell.qmenu.err = e;
-                shell.qmenu.rows.clear();
-            }
-        },
-        Err(e) => {
-            shell.qmenu.err = e;
-            shell.qmenu.rows.clear();
-        }
-    }
+    load(shell, Kind::Wifi);
 }
 
 fn load_bt(shell: &mut Shell) {
@@ -381,18 +458,7 @@ fn load_bt(shell: &mut Shell) {
         shell.qmenu.loading = false;
         return;
     }
-    let text = match run_cmd("bluetoothctl", &["devices"]) {
-        Ok(t) => t,
-        Err(e) => {
-            shell.qmenu.err = e;
-            shell.qmenu.rows.clear();
-            return;
-        }
-    };
-    // Сбой списка «Connected» не прячет известные устройства: просто никто не помечен.
-    let connected = run_cmd("bluetoothctl", &["devices", "Connected"]).unwrap_or_default();
-    shell.qmenu.err.clear();
-    shell.qmenu.rows = parse_bt(&text, &connected);
+    load(shell, Kind::Bt);
 }
 
 fn activate(shell: &mut Shell, index: u16) {
@@ -434,7 +500,10 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
     if std::env::var_os("N9_DUMP").is_some() {
         return Err("кадр без опроса".into());
     }
-    match std::process::Command::new(bin)
+    // `timeout`: зависший bluetoothd/NetworkManager не держит рабочий поток вечно.
+    match std::process::Command::new("timeout")
+        .arg(CMD_TIMEOUT_S)
+        .arg(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -442,6 +511,8 @@ fn run_cmd(bin: &str, args: &[&str]) -> Result<String, String> {
         .output()
     {
         Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        // 124 — `timeout` прервал команду
+        Ok(o) if o.status.code() == Some(124) => Err(format!("Нет ответа {bin}")),
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.stderr);
             let out = String::from_utf8_lossy(&o.stdout);
@@ -827,6 +898,24 @@ mod tests {
         assert!(on_act(&mut s, &Act::MenuRow(0)));
         assert_eq!(s.qmenu.rows[0].sub, sub);
         assert!(s.take_actions().is_empty());
+    }
+
+    #[test]
+    fn loaded_list_applies_only_to_its_menu() {
+        let mut s = fresh();
+        s.st.wifi = true;
+        s.qmenu.kind = Kind::Wifi;
+        s.qmenu.loading = true;
+        let row = Row { key: "Дом".into(), title: "Дом".into(), sub: String::new(), on: true };
+        // меню переключили на Bluetooth, пока грузился Wi-Fi: чужой ответ не применяем
+        assert!(!apply_loaded(&mut s, (Kind::Bt, Ok(vec![row.clone()]))));
+        assert!(s.qmenu.rows.is_empty() && s.qmenu.loading);
+        assert!(apply_loaded(&mut s, (Kind::Wifi, Ok(vec![row]))));
+        assert_eq!(s.qmenu.rows.len(), 1);
+        assert!(!s.qmenu.loading && s.qmenu.err.is_empty());
+        assert!(apply_loaded(&mut s, (Kind::Wifi, Err("Нет ответа nmcli".into()))));
+        assert!(s.qmenu.rows.is_empty());
+        assert_eq!(s.qmenu.err, "Нет ответа nmcli");
     }
 
     #[test]

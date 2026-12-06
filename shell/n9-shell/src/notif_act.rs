@@ -82,6 +82,29 @@ pub(super) fn on_act(shell: &mut Shell, act: &Act) -> bool {
     true
 }
 
+/// Потолок ответа n9-notifyd: вызов идёт из главного потока оболочки.
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+thread_local! {
+    /// Одно соединение на всё время (раньше — новое на каждый опрос шторки раз в 3 с).
+    static CONN: std::cell::RefCell<Option<zbus::blocking::Connection>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `List()` у n9-notifyd по постоянному соединению. Сбой — соединение сбросить, в следующий раз заново.
+fn list_call() -> Option<zbus::Message> {
+    CONN.with(|cell| {
+        let mut conn = cell.borrow_mut();
+        if conn.is_none() {
+            *conn = zbus::blocking::connection::Builder::session().ok()?.method_timeout(LIST_TIMEOUT).build().ok();
+        }
+        let r = conn.as_ref()?.call_method(Some("org.n9.Notifications1"), "/org/n9/Notifications", Some("org.n9.Notifications1"), "List", &());
+        if r.is_err() {
+            *conn = None;
+        }
+        r.ok()
+    })
+}
+
 /// Ответ List: a(ussssasx) — id, app_name, app_icon, summary, body, actions, ts_ms.
 type ListRow = (u32, String, String, String, String, Vec<String>, i64);
 
@@ -91,16 +114,7 @@ pub(super) fn refresh(st: &mut State) -> bool {
     if std::env::var_os("N9_DUMP").is_some() {
         return false;
     }
-    let Ok(conn) = zbus::blocking::Connection::session() else { return false };
-    let Ok(m) = conn.call_method(
-        Some("org.n9.Notifications1"),
-        "/org/n9/Notifications",
-        Some("org.n9.Notifications1"),
-        "List",
-        &(),
-    ) else {
-        return false;
-    };
+    let Some(m) = list_call() else { return false };
     let Ok(rows) = m.body().deserialize::<Vec<ListRow>>() else { return false };
     let next: Vec<(u32, Vec<Btn>)> = rows
         .into_iter()

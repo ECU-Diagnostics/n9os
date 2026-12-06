@@ -18,6 +18,8 @@ enum Cmd {
     Toggle,
     Quiet(Vec<i32>),
     ToggleKeyboard,
+    /// Масштаб выхода в 120-х долях (как wp_fractional_scale): 330 = 2.75.
+    SetScale(u32),
 }
 
 struct Comp1 {
@@ -34,6 +36,19 @@ impl Comp1 {
         let _ = self.tx.send(Cmd::Toggle);
     }
     /// Кнопка панели оболочки: спрятать экранную клавиатуру, повторно — вернуть.
+    /// Масштаб интерфейса на лету (плитка «Масштаб» в шторке). 1.0..=4.0, иначе ничего.
+    fn set_scale(&self, scale: f64) {
+        if let Some(q) = crate::output::scale_120ths(scale) {
+            let _ = self.tx.send(Cmd::SetScale(q));
+        }
+    }
+
+    /// Текущий масштаб выхода.
+    #[zbus(property)]
+    fn scale(&self) -> f64 {
+        crate::output::current_scale_hint()
+    }
+
     fn toggle_keyboard(&self) {
         let _ = self.tx.send(Cmd::ToggleKeyboard);
     }
@@ -65,6 +80,7 @@ pub fn install(handle: &LoopHandle<'static, N9State>) {
                 Cmd::Show(show) => crate::shell::overview_show(state, show),
                 Cmd::Toggle => crate::shell::overview_toggle(state),
                 Cmd::ToggleKeyboard => crate::input::toggle_input_method(state),
+                Cmd::SetScale(q) => crate::output::apply_scale(state, q as f64 / 120.0),
             }
         }
     });

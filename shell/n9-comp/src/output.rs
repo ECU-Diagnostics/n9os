@@ -74,6 +74,61 @@ pub fn create_panel(dh: &DisplayHandle) -> Output {
     output
 }
 
+/// Масштаб в 120-х долях, если он в разумных пределах 1.0..=4.0 (иначе None).
+pub fn scale_120ths(scale: f64) -> Option<u32> {
+    (scale.is_finite() && (1.0..=4.0).contains(&scale)).then(|| (scale * 120.0).round() as u32)
+}
+
+static SCALE_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Масштаб для свойства D-Bus (поток шины не видит Output): последнее применённое значение.
+pub fn current_scale_hint() -> f64 {
+    let bits = SCALE_BITS.load(std::sync::atomic::Ordering::Relaxed);
+    if bits == 0 { PANEL_SCALE } else { f64::from_bits(bits) }
+}
+
+/// Запомнить масштаб для `current_scale_hint` (бэкенд зовёт при старте, apply_scale — при смене).
+pub fn note_scale(scale: f64) {
+    SCALE_BITS.store(scale.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Сменить масштаб выхода на лету: wl_output/fractional-scale всем поверхностям,
+/// перераскладка слоёв (оболочка, клавиатура) и новые размеры окон.
+pub fn apply_scale(state: &mut crate::state::N9State, scale: f64) {
+    use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
+    use smithay::wayland::fractional_scale::with_fractional_scale;
+    if (state.output.current_scale().fractional_scale() - scale).abs() < 0.001 {
+        return;
+    }
+    state.output.change_current_state(None, None, Some(Scale::Fractional(scale)), None);
+    note_scale(scale);
+    let advertise = |root: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface| {
+        with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |_, states, _| with_fractional_scale(states, |f| f.set_preferred_scale(scale)),
+            |_, _, _| true,
+        );
+    };
+    let toplevels: Vec<_> = state.xdg_shell_state.toplevel_surfaces().to_vec();
+    for t in &toplevels {
+        advertise(t.wl_surface());
+    }
+    {
+        let mut map = smithay::desktop::layer_map_for_output(&state.output);
+        for layer in map.layers() {
+            advertise(layer.wl_surface());
+        }
+        map.arrange();
+    }
+    for t in &toplevels {
+        crate::shell::xdg_reconfigure(state, t);
+    }
+    state.needs_redraw = true;
+    tracing::info!(scale, "масштаб выхода сменён");
+}
+
 #[cfg(test)]
 mod tests {
     use super::{integer_output_scale, PANEL_H, PANEL_SCALE, PANEL_W};
@@ -81,6 +136,15 @@ mod tests {
         output::Scale,
         utils::{Physical, Size},
     };
+
+    #[test]
+    fn scale_bounds() {
+        assert_eq!(super::scale_120ths(2.75), Some(330));
+        assert_eq!(super::scale_120ths(1.75), Some(210));
+        assert_eq!(super::scale_120ths(0.5), None);
+        assert_eq!(super::scale_120ths(f64::NAN), None);
+        assert_eq!(super::scale_120ths(9.0), None);
+    }
 
     #[test]
     fn fractional_2_75_advertises_integer_3_and_logical_393x816() {

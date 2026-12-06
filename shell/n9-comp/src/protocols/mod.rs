@@ -11,10 +11,13 @@ mod screencopy;
 mod session_lock;
 
 pub use idle::notify_activity;
+pub use idle::sync as idle_sync;
 pub use screencopy::{screencopy_finish, screencopy_wants_frame};
 pub use session_lock::{is_locked, lock_wl_surface};
 #[cfg(test)]
 pub(crate) use session_lock::set_locked_for_test;
+#[cfg(test)]
+pub(crate) use output_power::request_dpms;
 
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;

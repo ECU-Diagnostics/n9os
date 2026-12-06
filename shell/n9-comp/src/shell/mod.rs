@@ -12,7 +12,12 @@ pub mod overview;
 mod recents;
 mod xdg;
 
-pub use focus::{focus_top, surface_at};
+/// Новый configure окну после смены масштаба выхода (размер зоны в dp поменялся).
+pub fn xdg_reconfigure(state: &crate::state::N9State, toplevel: &smithay::wayland::shell::xdg::ToplevelSurface) {
+    xdg::reconfigure(state, toplevel, true);
+}
+
+pub use focus::{focus_top, surface_at, surface_window_hidden};
 /// Recents palette (Breeze values), shared with the decoration renderer.
 pub mod colors {
     pub use super::recents::{TEXT, TILE};
@@ -253,6 +258,27 @@ pub fn draw_items(state: &N9State, now: Instant) -> Vec<DrawItem> {
         .filter_map(|item| match item {
             SceneItem::Surface(item) => Some(item),
             SceneItem::Decor(_) => None,
+        })
+        .collect()
+}
+
+/// Видимые окна снизу вверх: поверхность, прямоугольник геометрии на выходе и «сплошное ли»
+/// (без анимации: может закрыть собой нижние). В «Задачах» окна нарисованы карточками не на своих
+/// местах, поэтому там пусто: перекрытие не считаем.
+pub fn window_rects(state: &N9State, now: Instant) -> Vec<(WlSurface, Rectangle<i32, Logical>, bool)> {
+    if state.shell.overview.is_active() {
+        return Vec::new();
+    }
+    state
+        .shell
+        .windows
+        .iter()
+        .filter_map(|win| {
+            animation::presentation(win, now)?;
+            let surface = win.wl_surface()?;
+            let geo = win.window.geometry();
+            let rect = Rectangle::new(xdg::placed_origin(state, &win.window) + geo.loc, geo.size);
+            Some((surface, rect, win.anim.is_none()))
         })
         .collect()
 }

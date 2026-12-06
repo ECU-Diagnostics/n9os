@@ -102,6 +102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     event_loop.run(None, &mut state, |state| {
         let _ = state.display_handle.flush_clients();
         state.output.cleanup();
+        // Ингибитор простоя по видимости окна: смена стека, замок и сворачивание будят цикл.
+        protocols::idle_sync(state);
         if state.screenshot_due {
             state.needs_redraw = true;
         }

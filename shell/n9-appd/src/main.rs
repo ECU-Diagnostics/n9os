@@ -23,6 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_secs(2);
+/// Такт при погашенном экране: в кармане демон не будит процессор, шину и композитор раз в 2 с.
+const TICK_DARK: Duration = Duration::from_secs(10);
+/// Неизменный список «тихих» композитору подтверждаем не чаще (аренда у него `LEASE` = 60 с).
+const QUIET_RENEW_MS: u64 = 10_000;
 /// Метка ждёт появления scope столько, потом забывается.
 const PENDING_MS: u64 = 30_000;
 /// Не найден .desktop / не запустилось — не пробовать столько.
@@ -59,9 +63,18 @@ struct Daemon {
     audio: Option<(u64, BTreeSet<String>)>,
     usage: usage::Usage,
     conn: zbus::blocking::Connection,
+    /// Соединение для опроса MPRIS с коротким потолком ответа (`audio::MPRIS_TIMEOUT`).
+    /// Создаётся при первой нужде.
+    mpris: Option<zbus::blocking::Connection>,
     shared: Arc<dbus::Shared>,
     /// Композитору последний раз ушёл непустой список.
     quiet_sent: bool,
+    /// Что и когда последний раз подтвердил композитор: неизменный список не шлём каждый такт.
+    quiet_last: Option<(Vec<i32>, u64)>,
+    /// Соединение для SetQuiet с потолком ответа `COMP_TIMEOUT` (зависший композитор не вешает демон).
+    comp: Option<zbus::blocking::Connection>,
+    /// Экран включён (по `ScreenOn` от n9-powerd; не знаем — считаем включённым).
+    screen_on: bool,
 }
 
 const COMP_DEST: &str = "org.n9.Comp1";
@@ -119,7 +132,8 @@ impl Daemon {
 
     /// Сообщить композитору полный список PID «тихих» клиентов (замораживаемые и замороженные).
     /// Композитор перестаёт слать им frame callbacks/configure: иначе буфер сокета замороженного
-    /// клиента переполняется и его отключают. Список — аренда, повторяется каждый такт.
+    /// клиента переполняется и его отключают. Список — аренда: при изменении шлём сразу,
+    /// неизменный подтверждаем раз в `QUIET_RENEW_MS`.
     /// false — композитор не ответил: заморозку начинать нельзя.
     fn sync_quiet(&mut self) -> bool {
         let pids = policy::merge_pids(
@@ -131,10 +145,21 @@ impl Daemon {
         if pids.is_empty() && !self.quiet_sent {
             return true;
         }
-        let ok = call_comp_quiet(&self.conn, pids.clone());
+        let now = now_ms(self.t0);
+        if !quiet_due(&pids, self.quiet_last.as_ref(), now) {
+            return true;
+        }
+        if self.comp.is_none() {
+            self.comp = comp_conn();
+        }
+        let ok = self.comp.as_ref().is_some_and(|c| call_comp_quiet(c, &pids));
         if ok {
             self.quiet_sent = !pids.is_empty();
+            self.quiet_last = Some((pids, now));
         } else {
+            self.quiet_last = None;
+            // Шина могла перезапуститься: мёртвое соединение не держим, в следующий раз заведём новое.
+            self.comp = None;
             eprintln!("n9-appd: композитор (org.n9.Comp1.SetQuiet) не ответил — заморозку не начинаю");
         }
         ok
@@ -175,7 +200,16 @@ impl Daemon {
                 return s.clone();
             }
         }
-        let s = audio::playing_scopes(Some(&self.conn));
+        if self.mpris.is_none() {
+            self.mpris = audio::mpris_conn();
+        }
+        let frozen: BTreeSet<String> = self
+            .apps
+            .values()
+            .filter(|t| t.app.frozen)
+            .flat_map(|t| t.scopes.iter().map(|s| s.unit.clone()))
+            .collect();
+        let s = audio::playing_scopes(self.mpris.as_ref(), &frozen);
         self.audio = Some((now, s.clone()));
         s
     }
@@ -451,7 +485,7 @@ impl Daemon {
         self.lmk(now);
         self.prelaunch(now);
         self.publish();
-        // Аренда у композитора: подтверждать каждый такт, пока есть кого беречь.
+        // Аренда у композитора: подтверждать, пока есть кого беречь (`sync_quiet` сам решит, пора ли).
         if self.quiet_sent || self.apps.values().any(|t| t.app.frozen || t.quiet_since.is_some()) {
             self.sync_quiet();
         }
@@ -534,6 +568,12 @@ impl Daemon {
                 }
             }
             Msg::Pressure => {}
+            Msg::Screen(on) => {
+                if on != self.screen_on {
+                    eprintln!("n9-appd: экран {}", if on { "включён" } else { "погашен" });
+                }
+                self.screen_on = on;
+            }
             Msg::Quit => return false,
         }
         self.tick();
@@ -548,15 +588,50 @@ impl Daemon {
     }
 }
 
-/// `org.n9.Comp1.SetQuiet(pids)` с таймаутом: зависший композитор не должен вешать демон.
-fn call_comp_quiet(conn: &zbus::blocking::Connection, pids: Vec<i32>) -> bool {
-    let conn = conn.clone();
-    let (tx, rx) = channel::<bool>();
+/// Отдельное соединение для SetQuiet с потолком ответа: раньше на каждый вызов заводился
+/// поток ОС, а при зависшем композиторе такие потоки копились.
+fn comp_conn() -> Option<zbus::blocking::Connection> {
+    zbus::blocking::connection::Builder::session().ok()?.method_timeout(COMP_TIMEOUT).build().ok()
+}
+
+/// `org.n9.Comp1.SetQuiet(pids)`: зависший композитор держит не дольше `COMP_TIMEOUT`.
+fn call_comp_quiet(conn: &zbus::blocking::Connection, pids: &[i32]) -> bool {
+    conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "SetQuiet", &(pids,)).is_ok()
+}
+
+/// Пора ли слать список композитору: изменился или пора подтвердить аренду.
+fn quiet_due(pids: &[i32], last: Option<&(Vec<i32>, u64)>, now: u64) -> bool {
+    match last {
+        Some((sent, at)) => sent.as_slice() != pids || now >= at + QUIET_RENEW_MS,
+        None => true,
+    }
+}
+
+/// Такт демона: при погашенном экране реже.
+fn tick_period(screen_on: bool) -> Duration {
+    if screen_on { TICK } else { TICK_DARK }
+}
+
+/// Следить за `ScreenOn` у n9-powerd (PropertiesChanged), слать `Msg::Screen`.
+/// n9-powerd ещё нет или шины нет — молчим: демон считает экран включённым (обычный такт).
+fn spawn_screen_watch(tx: Sender<Msg>) {
     std::thread::spawn(move || {
-        let r = conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "SetQuiet", &(pids,));
-        let _ = tx.send(r.is_ok());
+        let Ok(conn) = zbus::blocking::Connection::session() else { return };
+        let Ok(p) = zbus::blocking::Proxy::new(&conn, "org.n9.Power1", "/org/n9/Power", "org.n9.Power1") else { return };
+        let changes = p.receive_property_changed::<bool>("ScreenOn");
+        if let Ok(on) = p.get_property::<bool>("ScreenOn") {
+            if tx.send(Msg::Screen(on)).is_err() {
+                return;
+            }
+        }
+        for ch in changes {
+            if let Ok(on) = ch.get() {
+                if tx.send(Msg::Screen(on)).is_err() {
+                    return;
+                }
+            }
+        }
     });
-    rx.recv_timeout(COMP_TIMEOUT).unwrap_or(false)
 }
 
 /// PSI-триггер: ядро будит, когда за 2 с набралось ≥150 мс ожидания памяти.
@@ -620,6 +695,7 @@ fn main() {
     if cfg.lmk.enabled {
         spawn_psi(tx.clone());
     }
+    spawn_screen_watch(tx.clone());
     drop(tx);
 
     let mut d = Daemon {
@@ -639,15 +715,20 @@ fn main() {
         audio: None,
         usage: usage::Usage::load(),
         conn,
+        mpris: None,
         shared,
         quiet_sent: false,
+        quiet_last: None,
+        comp: None,
+        screen_on: true,
     };
     d.tick();
     let mut last_tick = Instant::now();
     loop {
         // Такт по часам, а не только по тишине в канале: частые сообщения не должны его
-        // откладывать (аренда «тихих» у композитора — 15 с).
-        let wait = TICK.saturating_sub(last_tick.elapsed());
+        // откладывать. Экран погашен — такт реже (TICK_DARK).
+        let tick = tick_period(d.screen_on);
+        let wait = tick.saturating_sub(last_tick.elapsed());
         match rx.recv_timeout(wait) {
             Ok(m) => {
                 if !d.handle(m) {
@@ -657,7 +738,7 @@ fn main() {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        if last_tick.elapsed() >= TICK {
+        if last_tick.elapsed() >= tick_period(d.screen_on) {
             d.tick();
             last_tick = Instant::now();
         }
@@ -671,6 +752,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_sent_only_on_change_or_renewal() {
+        let last = (vec![10, 20], 1_000);
+        assert!(quiet_due(&[10, 20], None, 0));
+        assert!(!quiet_due(&[10, 20], Some(&last), 1_000 + QUIET_RENEW_MS - 1));
+        assert!(quiet_due(&[10, 20], Some(&last), 1_000 + QUIET_RENEW_MS));
+        assert!(quiet_due(&[10], Some(&last), 1_001));
+        assert!(quiet_due(&[], Some(&last), 1_001));
+    }
+
+    #[test]
+    fn dark_tick_is_slower_and_renewal_fits_lease() {
+        assert_eq!(tick_period(true), TICK);
+        assert!(tick_period(false) > TICK);
+        // такт при погашенном экране и подтверждение аренды — с запасом внутри 60 с аренды композитора
+        assert!(TICK_DARK.as_millis() as u64 + QUIET_RENEW_MS < 60_000 / 2);
+    }
 
     #[test]
     fn unit_like_shell() {

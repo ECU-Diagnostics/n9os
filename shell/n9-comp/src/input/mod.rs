@@ -13,6 +13,7 @@ mod text;
 
 pub use events::process_input_event;
 pub use events::paint_nav_hint;
+pub(crate) use events::screen_went_dark;
 pub(crate) use events::shell_home;
 pub use libinput_filter::open_libinput;
 pub use text::dismiss_input_method;
@@ -57,6 +58,8 @@ pub struct InputHub {
     pointer_shown: bool,
     /// `zwp_text_input_v3` is enabled. Cleared on disable, focus change, or dismiss.
     im_active: bool,
+    /// Касания, опущенные при погашенной панели (`events::DarkTouch`).
+    dark_touch: events::DarkTouch,
 }
 
 impl InputHub {
@@ -67,6 +70,7 @@ impl InputHub {
             cursor: CursorImageStatus::default_named(),
             pointer_shown: false,
             im_active: false,
+            dark_touch: events::DarkTouch::default(),
         }
     }
 }

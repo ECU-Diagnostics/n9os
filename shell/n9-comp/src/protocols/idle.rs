@@ -1,17 +1,22 @@
 //! ext-idle-notify plus zwp_idle_inhibit_manager_v1 (caffeine).
 //!
 //! The inhibit global is not created until [`init`] runs. The lead inserts
-//! `idle::init(dh)` in `ProtocolExtra::new`. While at least one inhibitor is
-//! alive, a 1 s calloop timer calls [`crate::protocols::notify_activity`] and
-//! `IdleNotifierState::set_is_inhibited(true)` so a timeout shorter than the
-//! tick cannot emit `idled`. The timer is removed when the list is empty.
+//! `idle::init(dh)` in `ProtocolExtra::new`.
+//!
+//! Ингибитор действует, только пока его поверхность видна: она (или её корень для
+//! подповерхности) есть в сцене `shell::draw_items` — не свёрнута, не под замком, — и панель
+//! включена. Фоновый плеер с ингибитором больше не держит экран (аудит 07.12, п. 4).
+//! `IdleNotifierState::set_is_inhibited(true)` сам снимает таймеры простоя smithay, поэтому
+//! секундный таймер с `notify_activity` убран: композитор не просыпается раз в секунду.
+//! Окно, целиком закрытое сплошным окном выше по стеку (другое приложение на весь экран), тоже
+//! не держит: в сцене оно есть, но его не видно. Окно поменьше сверху (диалог) не закрывает.
+//! Видимость пересчитывается при создании и смерти ингибитора, при смене DPMS и на каждом
+//! обороте цикла (`sync`), пока есть хоть один ингибитор: смена стека всегда будит цикл.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::Instant;
 
-use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::RegistrationToken;
 use smithay::reexports::wayland_protocols::wp::idle_inhibit::zv1::server::{
     zwp_idle_inhibit_manager_v1::{self, ZwpIdleInhibitManagerV1},
     zwp_idle_inhibitor_v1::{self, ZwpIdleInhibitorV1},
@@ -22,6 +27,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::compositor;
 use smithay::wayland::idle_notify::{IdleNotifierHandler, IdleNotifierState};
+use smithay::utils::{Logical, Rectangle};
 use smithay::wayland::{Dispatch2, GlobalDispatch2};
 
 use crate::state::N9State;
@@ -41,12 +47,13 @@ struct Inhibitor {
 
 struct InhibitStore {
     inhibitors: Vec<Inhibitor>,
-    timer: Option<RegistrationToken>,
+    /// Последнее решение, отданное в `set_is_inhibited`.
+    active: bool,
 }
 
 static INHIBIT: Mutex<InhibitStore> = Mutex::new(InhibitStore {
     inhibitors: Vec::new(),
-    timer: None,
+    active: false,
 });
 
 static GLOBAL_UP: AtomicBool = AtomicBool::new(false);
@@ -114,7 +121,7 @@ impl Dispatch2<ZwpIdleInhibitManagerV1, N9State> for InhibitGlobal {
                 compositor::add_destruction_hook::<N9State, _>(&surface, |state, dead| {
                     remove_surface(state, dead);
                 });
-                refresh(state, false);
+                refresh(state);
                 crate::protocols::notify_activity(state);
             }
             zwp_idle_inhibit_manager_v1::Request::Destroy => {}
@@ -141,73 +148,107 @@ impl Dispatch2<ZwpIdleInhibitorV1, N9State> for InhibitorData {
 
     fn destroyed(&self, state: &mut N9State, _client: ClientId, resource: &ZwpIdleInhibitorV1) {
         lock().inhibitors.retain(|inh| inh.obj != *resource);
-        refresh(state, false);
+        refresh(state);
     }
 }
 
 fn remove_surface(state: &mut N9State, surface: &WlSurface) {
     lock().inhibitors.retain(|inh| inh.surface != *surface);
-    refresh(state, false);
+    refresh(state);
 }
 
-/// Returns whether any inhibitor is still alive.
-fn refresh(state: &mut N9State, from_timer: bool) -> bool {
-    let active = {
+/// Пересчёт на обороте цикла: без ингибиторов (обычный случай) — только взгляд под мьютекс.
+pub fn sync(state: &mut N9State) {
+    {
+        let guard = lock();
+        if guard.inhibitors.is_empty() && !guard.active {
+            return;
+        }
+    }
+    refresh(state);
+}
+
+/// Корень дерева подповерхностей: в сцене лежат только корни.
+fn root_of(surface: &WlSurface) -> WlSurface {
+    let mut root = surface.clone();
+    while let Some(parent) = compositor::get_parent(&root) {
+        root = parent;
+    }
+    root
+}
+
+/// Держит ли простой хоть один ингибитор: панель включена и поверхность в сцене.
+fn inhibits<S: PartialEq>(dpms_on: bool, roots: &[S], drawn: &[S]) -> bool {
+    dpms_on && roots.iter().any(|root| drawn.contains(root))
+}
+
+/// Окна (снизу вверх: id, прямоугольник, сплошное), целиком закрытые сплошным окном выше.
+fn covered<S: Clone>(wins: &[(S, Rectangle<i32, Logical>, bool)]) -> Vec<S> {
+    wins.iter()
+        .enumerate()
+        .filter(|(i, (_, rect, _))| wins[i + 1..].iter().any(|(_, above, solid)| *solid && above.contains_rect(*rect)))
+        .map(|(_, (id, _, _))| id.clone())
+        .collect()
+}
+
+/// Возвращает, держится ли простой сейчас.
+fn refresh(state: &mut N9State) -> bool {
+    let roots: Vec<WlSurface> = {
         let mut guard = lock();
         guard
             .inhibitors
             .retain(|inh| inh.obj.is_alive() && inh.surface.is_alive());
-        !guard.inhibitors.is_empty()
+        guard.inhibitors.iter().map(|inh| root_of(&inh.surface)).collect()
     };
+    let active = !roots.is_empty() && state.dpms_on && {
+        let now = Instant::now();
+        let hidden = covered(&crate::shell::window_rects(state, now));
+        let drawn: Vec<WlSurface> = crate::shell::draw_items(state, now)
+            .into_iter()
+            .map(|item| item.surface)
+            .filter(|surface| !hidden.contains(surface))
+            .collect();
+        inhibits(state.dpms_on, &roots, &drawn)
+    };
+    lock().active = active;
     state.idle_notifier_state.set_is_inhibited(active);
-    if active {
-        arm_timer(state);
-    } else {
-        disarm_timer(state, from_timer);
-    }
     active
 }
 
-fn arm_timer(state: &mut N9State) {
-    {
-        let guard = lock();
-        if guard.timer.is_some() || guard.inhibitors.is_empty() {
-            return;
-        }
-    }
-    let inserted = state.loop_handle.insert_source(
-        Timer::from_duration(Duration::from_secs(1)),
-        |_deadline, _meta, state| {
-            let active = refresh(state, true);
-            if !active {
-                TimeoutAction::Drop
-            } else {
-                crate::protocols::notify_activity(state);
-                TimeoutAction::ToDuration(Duration::from_secs(1))
-            }
-        },
-    );
-    match inserted {
-        Ok(token) => {
-            let mut guard = lock();
-            if guard.inhibitors.is_empty() || guard.timer.is_some() {
-                drop(guard);
-                state.loop_handle.remove(token);
-            } else {
-                guard.timer = Some(token);
-            }
-        }
-        Err(err) => tracing::warn!("idle-inhibit timer: {err:?}"),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::{covered, inhibits};
+    use smithay::utils::{Logical, Rectangle};
 
-fn disarm_timer(state: &mut N9State, from_timer: bool) {
-    let token = lock().timer.take();
-    // The firing callback must Drop itself. Removing it here is not allowed.
-    if from_timer {
-        return;
+    fn r(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new((x, y).into(), (w, h).into())
     }
-    if let Some(token) = token {
-        state.loop_handle.remove(token);
+
+    #[test]
+    fn covered_window_does_not_count() {
+        let full = r(0, 0, 1080, 2340);
+        // плеер внизу, другое приложение на весь экран сверху: плеер закрыт
+        assert_eq!(covered(&[(1, full, true), (2, full, true)]), vec![1]);
+        // плеер сверху: держит он, нижнее закрыто
+        assert_eq!(covered(&[(2, full, true), (1, full, true)]), vec![2]);
+        // сверху диалог поменьше: плеер виден
+        assert!(covered(&[(1, full, true), (2, r(100, 800, 880, 600), true)]).is_empty());
+        // верхнее ещё открывается (анимация): нижнее не закрыто
+        assert!(covered(&[(1, full, true), (2, full, false)]).is_empty());
+        // закрывает не обязательно соседнее сверху
+        assert_eq!(covered(&[(1, full, true), (2, full, true), (3, r(0, 0, 10, 10), true)]), vec![1]);
+        assert!(covered::<i32>(&[]).is_empty());
+    }
+
+    #[test]
+    fn only_visible_inhibitor_holds_idle() {
+        // 1 — окно плеера с ингибитором, 2 и 3 — другие поверхности сцены
+        assert!(inhibits(true, &[1], &[2, 1, 3]));
+        // свернули или ушли под замок: в сцене его нет
+        assert!(!inhibits(true, &[1], &[2, 3]));
+        // панель погашена: не держим, даже если окно на месте
+        assert!(!inhibits(false, &[1], &[1]));
+        assert!(!inhibits::<i32>(true, &[], &[1]));
+        assert!(inhibits(true, &[4, 3], &[3]));
     }
 }

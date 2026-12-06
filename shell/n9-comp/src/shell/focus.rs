@@ -99,6 +99,13 @@ pub(super) fn desired_focus(state: &N9State) -> Option<WlSurface> {
         .and_then(|win| win.wl_surface())
 }
 
+/// Окно с этой поверхностью свёрнуто или скрыто (например, после «Домой»).
+pub fn surface_window_hidden(state: &N9State, surface: &WlSurface) -> bool {
+    state.shell.windows.iter().any(|win| {
+        win.wl_surface().as_ref() == Some(surface) && (win.minimized || win.hidden || !win.mapped)
+    })
+}
+
 fn topmost<'a, F>(state: &'a N9State, pred: F) -> Option<&'a ShellWindow>
 where
     F: Fn(&ShellWindow) -> bool,

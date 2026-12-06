@@ -146,6 +146,7 @@ pub fn init(state: &mut N9State) -> Result<DrmData, BoxError> {
         Some(OutputScale::Fractional(scale)),
         Some((0, 0).into()),
     );
+    crate::output::note_scale(scale);
     info!(connector = %iface, ?wl_mode.size, scale, "panel mode");
 
     let gbm = GbmDevice::new(fd).map_err(box_err)?;

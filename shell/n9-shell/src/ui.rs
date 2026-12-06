@@ -145,6 +145,8 @@ pub enum Tile {
     Keyboard,
     Rotate,
     Location,
+    /// Масштаб интерфейса: крупно 2.75 / средне 2.25 / мелко 1.75 (как плитка в KDE).
+    Scale,
     /// OTG: порт USB как хост (флешка, мышь через переходник) или только зарядка.
     Otg,
     /// Запасной идентификатор. Новые плитки шторки его не показывают.
@@ -489,7 +491,17 @@ pub enum TextEv {
 /// на этом телефоне попадает в набор номера. Закрытие слоёв — `Shell::apply_back`.
 pub fn perform_back() {}
 
+/// Будильник главного цикла для потока списков шторки.
+pub fn set_menu_wake(wake: crate::dbus::Wake) {
+    qs_menu::set_wake(wake);
+}
+
 impl Shell {
+    /// Порт OTG по сохранённому выбору — один раз при старте оболочки.
+    pub fn restore_otg_at_start(&mut self) {
+        qs_dev::restore_otg_at_start(self);
+    }
+
     pub fn new(apps: Vec<App>, cfg: &Config) -> Self {
         let (order, hidden) = home_layout::restore(&apps);
         let pages = home_layout::paginate(&order, &home_layout::geom(393.0, 816.0));
@@ -671,6 +683,13 @@ impl Shell {
         }
         if self.shade_open() && shade::poll_due(Instant::now()) {
             shade::on_poll(self);
+        }
+    }
+
+    /// Список Wi-Fi/Bluetooth в меню шторки дозрел в фоне после пробуждения цикла.
+    pub fn menu_loaded(&mut self) {
+        if qs_menu::take_loaded(self) {
+            self.dirty |= D_SHADE;
         }
     }
 

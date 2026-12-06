@@ -61,8 +61,16 @@ unfinished or unconfirmed. Some code comments and UI strings are in Russian.
 - **OTG tile** in quick settings (USB-C port dual role / charge only).
 - **Fixed:** the shell could hang at start-up waiting forever for a D-Bus reply from UPower (black screen after
   unlock). All system/session D-Bus calls from `n9-sys` now have a 3 s reply timeout.
-- **Auto-suspend** after 60 s of screen-off, power key wakes the phone. The SoC still does not reach its deepest sleep
-  state (the ADSP stays awake) - see [docs/sleep-and-power.md](docs/sleep-and-power.md#update-5-december-2026).
+- **Auto-suspend** after 60 s of screen-off, power key wakes the phone.
+- **The SoC now reaches CX shutdown in suspend** (7 December): the USB controller was never runtime-suspending and kept
+  the main rail up; a one-line udev rule fixes it. See
+  [docs/sleep-and-power.md](docs/sleep-and-power.md#update-7-december-2026-the-soc-reaches-cx-shutdown-in-suspend).
+  Overnight drain is not measured yet.
+- **Interface scale tile** (large / medium / small) that rescales the session live, without a restart.
+- **Touches are ignored while the panel is off**; background polling no longer wakes the CPU every second with the
+  screen off; a frozen media player can no longer hang the shell or the app manager (MPRIS calls have a reply ceiling
+  and run off the main loop).
+- The OTG tile remembers its setting across reboots.
 
 ## Screenshots of the Rust shell (prototype)
 

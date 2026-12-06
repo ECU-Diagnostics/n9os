@@ -735,6 +735,8 @@ pub enum CompCmd {
     Toggle,
     /// ToggleKeyboard: спрятать экранную клавиатуру, повторно — вернуть (кнопка панели).
     ToggleKeyboard,
+    /// SetScale: масштаб интерфейса в 120-х долях (330 = 2.75), плитка «Масштаб».
+    SetScale(u32),
 }
 
 /// Один рабочий поток на команды задачам композитора: вызовы уходят строго в
@@ -785,6 +787,7 @@ pub fn comp_overview(cmd: CompCmd) -> bool {
         CompCmd::Show(show) => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ShowOverview", &(show,)),
         CompCmd::Toggle => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ToggleOverview", &()),
         CompCmd::ToggleKeyboard => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "ToggleKeyboard", &()),
+        CompCmd::SetScale(q) => conn.call_method(Some(COMP_DEST), COMP_PATH, Some(COMP_DEST), "SetScale", &(q as f64 / 120.0,)),
     };
     match res {
         Ok(_) => true,

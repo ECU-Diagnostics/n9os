@@ -32,7 +32,13 @@ pub(super) fn create_global(dh: &DisplayHandle) {
 }
 
 pub fn request_dpms(state: &mut N9State, on: bool) {
+    if state.dpms_on && !on {
+        // Пальцы на экране в момент гашения: отменить у клиентов, дальше касания режет ввод.
+        crate::input::screen_went_dark(state);
+    }
     state.dpms_on = on;
+    // Погашенная панель ингибитор простоя не держит; включённая — снова по видимости.
+    super::idle_sync(state);
     crate::backend::apply_dpms(state);
     if on {
         state.needs_redraw = true;

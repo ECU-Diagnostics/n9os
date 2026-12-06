@@ -210,6 +210,12 @@ impl TouchGrab<N9State> for PerFingerDownGrab {
 
 pub fn process_input_event<B: InputBackend>(state: &mut N9State, event: InputEvent<B>) {
     purge_popups(state);
+    // Панель погашена (DPMS off): указатель и жесты тачпада не доходят ни до клиентов,
+    // ни до наших жестов. Касания режет `InputHub::dark_touch` в `touch_*_at` (общий путь со стендом).
+    // Клавиши не трогаем: кнопку питания и громкость читает n9-powerd, он и будит экран.
+    if !state.dpms_on && pointer_like(&event) {
+        return;
+    }
     match event {
         InputEvent::Keyboard { event } => {
             if physical_hotkey(state, event.key_code(), event.state()) {
@@ -338,21 +344,15 @@ pub fn process_input_event<B: InputBackend>(state: &mut N9State, event: InputEve
         InputEvent::TouchMotion { event } => on_touch_motion::<B>(state, event),
         InputEvent::TouchUp { event } => on_touch_up::<B>(state, event),
         InputEvent::TouchCancel { .. } => {
-            protocols::notify_activity(state);
-            nav_clear(state);
-            super::tapmark::cancel_all();
-            // Слоты «Задач» тоже: иначе следующее касание считается вторым пальцем.
-            shell::overview_touch_cancel(state);
-            if let Some(touch) = state.seat.get_touch() {
-                touch.cancel(state);
+            state.input_hub.dark_touch.clear();
+            if !state.dpms_on {
+                // Живые касания уже отменены в `screen_went_dark`.
+                return;
             }
-        }
-        InputEvent::TouchFrame { .. } => {
             protocols::notify_activity(state);
-            if let Some(touch) = state.seat.get_touch() {
-                touch.frame(state);
-            }
+            cancel_touches(state);
         }
+        InputEvent::TouchFrame { .. } => touch_frame(state),
         InputEvent::DeviceAdded { .. }
         | InputEvent::DeviceRemoved { .. }
         | InputEvent::TabletToolAxis { .. }
@@ -708,8 +708,102 @@ fn term_axis(
     pointer.frame(state);
 }
 
+/// Указатель и жесты тачпада: их при погашенной панели отбрасываем целиком.
+/// Отпускание кнопки мыши в темноте тоже теряется; на телефоне мыши почти не бывает.
+fn pointer_like<B: InputBackend>(event: &InputEvent<B>) -> bool {
+    matches!(
+        event,
+        InputEvent::PointerMotion { .. }
+            | InputEvent::PointerMotionAbsolute { .. }
+            | InputEvent::PointerButton { .. }
+            | InputEvent::PointerAxis { .. }
+            | InputEvent::GestureSwipeBegin { .. }
+            | InputEvent::GestureSwipeUpdate { .. }
+            | InputEvent::GestureSwipeEnd { .. }
+            | InputEvent::GesturePinchBegin { .. }
+            | InputEvent::GesturePinchUpdate { .. }
+            | InputEvent::GesturePinchEnd { .. }
+            | InputEvent::GestureHoldBegin { .. }
+            | InputEvent::GestureHoldEnd { .. }
+    )
+}
+
+/// Касания при погашенной панели (п. 1 аудита 07.12): в кармане щека не должна набирать
+/// PIN на замке и жать «Сбросить» в callui. Палец, опущенный в темноте, остаётся чужим до
+/// подъёма, даже если экран за это время включили кнопкой: иначе клиент получит
+/// motion/up без down. Касание экран не будит — это решает n9-powerd (`IdleResume`).
+#[derive(Debug, Default)]
+pub(super) struct DarkTouch {
+    /// Слоты пальцев, опущенных при погашенной панели.
+    slots: Vec<i32>,
+    /// В текущем кадре хоть одно событие касания прошло: `frame` шлём. Сбрасывается на `frame`,
+    /// иначе кадр с живым и «тёмным» пальцем (тёмный последним) остался бы без `frame`.
+    passed: bool,
+}
+
+impl DarkTouch {
+    /// `true` — событие отбросить.
+    fn down(&mut self, dark: bool, slot: i32) -> bool {
+        if !dark {
+            // Новый down в слоте «тёмного» пальца при светлом экране: его up потерялся
+            // (слот не опускается дважды). Слот забыть, иначе съедим первое касание.
+            self.slots.retain(|s| *s != slot);
+        } else if !self.slots.contains(&slot) {
+            self.slots.push(slot);
+        }
+        self.pass(dark || self.slots.contains(&slot))
+    }
+
+    fn motion(&mut self, dark: bool, slot: i32) -> bool {
+        self.pass(dark || self.slots.contains(&slot))
+    }
+
+    fn up(&mut self, dark: bool, slot: i32) -> bool {
+        let ours = self.slots.contains(&slot);
+        self.slots.retain(|s| *s != slot);
+        self.pass(dark || ours)
+    }
+
+    /// Запомнить, что событие прошло; вернуть `drop` как есть.
+    fn pass(&mut self, drop: bool) -> bool {
+        self.passed |= !drop;
+        drop
+    }
+
+    fn frame(&mut self, dark: bool) -> bool {
+        let drop = dark || !self.passed;
+        self.passed = false;
+        drop
+    }
+
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.passed = false;
+    }
+}
+
+/// Отменить все живые касания: клиентам `wl_touch.cancel`, наши жесты и «Задачи» сбросить.
+fn cancel_touches(state: &mut N9State) {
+    nav_clear(state);
+    super::tapmark::cancel_all();
+    // Слоты «Задач» тоже: иначе следующее касание считается вторым пальцем.
+    shell::overview_touch_cancel(state);
+    if let Some(touch) = state.seat.get_touch() {
+        touch.cancel(state);
+    }
+}
+
+/// Панель погасла: пальцы, лежащие на экране, у клиентов отменяем, иначе их `up`
+/// (уже в темноте) отбросится и клиент навсегда увидит палец опущенным.
+pub(crate) fn screen_went_dark(state: &mut N9State) {
+    state.input_hub.dark_touch.clear();
+    cancel_touches(state);
+}
+
 fn on_touch_down<B: InputBackend>(state: &mut N9State, event: B::TouchDownEvent) {
-    super::touch_used(state);
+    if state.dpms_on {
+        super::touch_used(state);
+    }
     let pos = absolute_location(state, &event);
     touch_down_at(state, event.slot(), pos, event.time());
 }
@@ -731,6 +825,9 @@ pub(crate) fn touch_down_at(
     pos: Point<f64, Logical>,
     time: smithay::backend::input::InputTime,
 ) {
+    if state.input_hub.dark_touch.down(!state.dpms_on, slot.into()) {
+        return;
+    }
     protocols::notify_activity(state);
     // Открытые «Задачи» забирают касание целиком: карточки, лента, «Закрыть все».
     let (_, _, lx, ly, _) = nav_local(state, pos);
@@ -803,6 +900,9 @@ pub(crate) fn touch_motion_at(
     pos: Point<f64, Logical>,
     time: smithay::backend::input::InputTime,
 ) {
+    if state.input_hub.dark_touch.motion(!state.dpms_on, slot.into()) {
+        return;
+    }
     protocols::notify_activity(state);
     crate::stats::touch();
     if shell::overview_owns_slot(state, slot.into()) {
@@ -831,6 +931,9 @@ pub(crate) fn touch_up_at(
     slot: smithay::backend::input::TouchSlot,
     time: smithay::backend::input::InputTime,
 ) {
+    if state.input_hub.dark_touch.up(!state.dpms_on, slot.into()) {
+        return;
+    }
     protocols::notify_activity(state);
     if shell::overview_owns_slot(state, slot.into()) {
         shell::overview_touch_up(state, slot.into());
@@ -852,6 +955,9 @@ pub(crate) fn touch_up_at(
 }
 
 pub(crate) fn touch_frame(state: &mut N9State) {
+    if state.input_hub.dark_touch.frame(!state.dpms_on) {
+        return;
+    }
     protocols::notify_activity(state);
     if let Some(touch) = state.seat.get_touch() {
         touch.frame(state);
@@ -874,7 +980,11 @@ fn update_keyboard_focus(state: &mut N9State, hit: Option<&WlSurface>) {
                     // focus_top would put the keyboard back on the top window.
                     set_keyboard_focus(state, Some(layer));
                 }
-                Some((_, KeyboardInteractivity::None)) => shell::focus_top(state),
+                Some((_, KeyboardInteractivity::None)) => {
+                    if !super::text::hidden_by_button(state) {
+                        shell::focus_top(state);
+                    }
+                }
                 None => {
                     shell::focus_top(state);
                     if is_toplevel(surface) || is_lock_surface(state, surface) || is_popup(surface) {
@@ -2088,6 +2198,85 @@ fn blend_chan(src: u8, dst: u8, sa: f64, inv: f64) -> u8 {
 }
 
 #[cfg(test)]
+mod dark_touch_tests {
+    use super::DarkTouch;
+
+    #[test]
+    fn dark_touch_is_dropped_whole() {
+        let mut d = DarkTouch::default();
+        assert!(d.down(true, 0));
+        assert!(d.frame(true));
+        // экран включили кнопкой, палец всё ещё лежит: его движение и подъём не клиенту
+        assert!(d.motion(false, 0));
+        assert!(d.frame(false));
+        assert!(d.up(false, 0));
+        assert!(d.frame(false));
+        // следующее касание при включённом экране проходит
+        assert!(!d.down(false, 0));
+        assert!(!d.frame(false));
+        assert!(!d.up(false, 0));
+    }
+
+    #[test]
+    fn lit_touch_passes_and_dark_drops_everything() {
+        let mut d = DarkTouch::default();
+        assert!(!d.down(false, 1));
+        assert!(!d.motion(false, 1));
+        assert!(!d.frame(false));
+        // в темноте любое событие любого слота отбрасывается
+        assert!(d.motion(true, 1));
+        assert!(d.up(true, 1));
+        assert!(d.frame(true));
+    }
+
+    #[test]
+    fn stale_dark_slot_does_not_eat_lit_touch() {
+        let mut d = DarkTouch::default();
+        // палец в темноте, его up потерялся, экран включили
+        assert!(d.down(true, 2));
+        assert!(!d.down(false, 2));
+        assert!(!d.motion(false, 2));
+        assert!(!d.up(false, 2));
+        assert!(!d.frame(false));
+        // в темноте повторный down того же слота по-прежнему отбрасывается
+        assert!(d.down(true, 4));
+        assert!(d.down(true, 4));
+    }
+
+    #[test]
+    fn frame_goes_out_if_any_event_passed() {
+        let mut d = DarkTouch::default();
+        assert!(d.down(true, 0));
+        assert!(d.frame(true));
+        // экран включили: в одном кадре живой палец и тёмный, тёмный последним
+        assert!(!d.down(false, 1));
+        assert!(d.motion(false, 0));
+        assert!(!d.frame(false));
+        // следующий кадр только с тёмным пальцем — без frame
+        assert!(d.motion(false, 0));
+        assert!(d.frame(false));
+        // и наоборот: тёмный первым, живой последним
+        assert!(d.motion(false, 0));
+        assert!(!d.motion(false, 1));
+        assert!(!d.frame(false));
+    }
+
+    #[test]
+    fn second_finger_after_wake_is_separate() {
+        let mut d = DarkTouch::default();
+        assert!(d.down(true, 0));
+        assert!(!d.down(false, 1));
+        assert!(!d.motion(false, 1));
+        assert!(d.motion(false, 0));
+        assert!(d.up(false, 0));
+        assert!(!d.up(false, 1));
+        d.down(true, 3);
+        d.clear();
+        assert!(!d.motion(false, 3));
+    }
+}
+
+#[cfg(test)]
 mod nav_tests {
     //! Машина краёв: кому палец, когда отбирать, что сообщить модели «Задач».
     //! Решение «домой / задачи / соседнее окно» проверяется в `shell::overview`.
@@ -2585,6 +2774,26 @@ mod nav_live_tests {
 
     fn home_calls() -> usize {
         SHELL_HOME_CALLS.with(|calls| calls.get())
+    }
+
+    #[test]
+    fn touches_are_ignored_while_dark() {
+        let mut state = test_state();
+        crate::protocols::request_dpms(&mut state, false);
+        let origin = output_logical_rect(&state).loc.to_f64();
+        let (_, h, _, _, _) = nav_local(&state, Point::from((0.0, 0.0)));
+        let slot = TouchSlot::from(Some(5u32));
+        // свайп от нижнего края: при включённом экране это «Домой»/«Задачи»
+        // (общий `nav` тут не смотрим: соседний живой тест крутит его параллельно)
+        touch_down_at(&mut state, slot, Point::from((origin.x + 200.0, origin.y + h - 3.0)), InputTime::from_millis(10));
+        assert_eq!(state.input_hub.dark_touch.slots, vec![5]);
+        touch_motion_at(&mut state, slot, Point::from((origin.x + 200.0, origin.y + h - 300.0)), InputTime::from_millis(40));
+        touch_up_at(&mut state, slot, InputTime::from_millis(60));
+        assert!(state.input_hub.dark_touch.slots.is_empty());
+        assert!(!shell::overview_active(&state));
+        assert!(!state.input_hub.pointer_shown);
+        crate::protocols::request_dpms(&mut state, true);
+        assert!(!state.input_hub.dark_touch.motion(false, 5));
     }
 
     #[test]

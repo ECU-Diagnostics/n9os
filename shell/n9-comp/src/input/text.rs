@@ -63,6 +63,15 @@ thread_local! {
     static HIDDEN_FOCUS: std::cell::RefCell<Option<WlSurface>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Клавиатуру спрятала кнопка, и фокус с тех пор никуда не ушёл. Касание слоя без
+/// клавиатуры (панель с кнопкой) не должно возвращать фокус окну: иначе второе нажатие
+/// кнопки увидит фокус и не покажет клавиатуру.
+pub fn hidden_by_button(state: &N9State) -> bool {
+    use smithay::reexports::wayland_server::Resource;
+    let unfocused = state.seat.get_keyboard().and_then(|k| k.current_focus()).is_none();
+    unfocused && HIDDEN_FOCUS.with(|h| h.borrow().as_ref().is_some_and(|s| s.is_alive()))
+}
+
 /// Кнопка «Клавиатура» на панели оболочки — переключатель.
 /// Клавиатура открыта — спрятать и запомнить поле. Спрятана кнопкой, а фокус с тех пор
 /// никуда не ушёл — вернуть фокус полю: приложение снова включит text-input, клавиатура
@@ -76,6 +85,10 @@ pub fn toggle_input_method(state: &mut N9State) {
     }
     let saved = HIDDEN_FOCUS.with(|h| h.borrow_mut().take());
     let Some(surface) = saved.filter(|s| s.is_alive()) else { return };
+    if crate::shell::surface_window_hidden(state, &surface) {
+        // Окно с полем свернули («Домой»): не отдавать фокус невидимому окну.
+        return;
+    }
     if focus.is_some() {
         // Пользователь уже тапнул в другое место: туда не вмешиваемся.
         return;

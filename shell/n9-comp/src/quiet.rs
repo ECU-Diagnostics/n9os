@@ -17,8 +17,10 @@ use smithay::reexports::wayland_server::{protocol::wl_surface::WlSurface, Resour
 
 use crate::state::ClientState;
 
-/// Сколько действует список без подтверждения (демон шлёт каждые ~2 с).
-pub const LEASE: Duration = Duration::from_secs(15);
+/// Сколько действует список без подтверждения. n9-appd шлёт его при каждом изменении и
+/// подтверждает раз в ~10 с (`QUIET_RENEW` в n9-appd, такт при погашенном экране тоже 10 с):
+/// запас на задержки его цикла (pw-dump, опрос MPRIS). Демон упал — клиенты обычные через минуту.
+pub const LEASE: Duration = Duration::from_secs(60);
 /// Потолок размера списка: защита от мусора по шине.
 const MAX_PIDS: usize = 4096;
 

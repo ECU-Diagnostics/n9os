@@ -219,6 +219,27 @@ counters in `qcom_stats`; a restart of ModemManager is not allowed from automate
   watchdog kills after resume did not recur with deep idle on. Power key wakes the phone, the screen comes on.
   The real sleep current is not measured yet.
 
+### Update, 7 December 2026: the SoC reaches CX shutdown in suspend
+
+Two things were keeping the SoC out of deep sleep, and neither was the ADSP:
+
+- **The USB controller never runtime-suspended.** `a600000.usb` (`dwc3-qcom`) has `power/control=on` by default, so with
+  no cable attached it stayed active and held `usb30_prim_gdsc` and the `gcc_usb30_*` / `gcc_aggre_usb3_prim_axi` clocks -
+  enough to keep CX up. With `power/control=auto` (udev rule `system/udev/91-n9-usb-autosuspend.rules`) the controller
+  suspends about 5 s after boot or unplug. A 60 s `rtcwake` suspend on battery then shows, in
+  `/sys/kernel/debug/qcom_stats`: **CXSD 58 s, DDR 58 s**, the ADSP and the modem asleep, the CPU cluster domain in its
+  deepest state. AOSD is still zero. Measure this on battery only: with a cable plugged in, USB is legitimately active.
+- **The deep-idle guard had switched deep idle off by mistake.** `n9-deepidle` counted a manual reboot and a
+  battery-empty shutdown as two crashes and disabled cpuidle state1/2 for good; with only WFI available, s2idle cannot
+  power the cluster down. The guard now counts a reset only if the boot died inside a short liveness window after deep
+  idle was armed or after a resume, and never when the phone comes back with an empty battery.
+
+An earlier test that stopped the ADSP remoteproc during suspend was run with a cable attached and deep idle off, so
+it proved nothing. Stopping and restarting the ADSP remoteproc itself is safe on this kernel.
+
+Sleep current over a night on battery is the next measurement. OTG host mode after the controller has suspended is
+not verified yet.
+
 ---
 
 ## 5. Charging and the battery gauge

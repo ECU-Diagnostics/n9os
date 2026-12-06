@@ -21,11 +21,14 @@ pub(super) struct State {
     pub saver: bool,
     /// OTG: None — порта нет (плитку не показываем), Some(true) — dual (хост при переходнике).
     pub otg: Option<bool>,
+    /// Выбор владельца из ~/.config/n9/otg уже вернули в порт в этой сессии
+    /// (ядро после каждой загрузки ставит dual).
+    pub otg_restored: bool,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { mode: SoundMode::Ring, saver: false, otg: None }
+        Self { mode: SoundMode::Ring, saver: false, otg: None, otg_restored: false }
     }
 }
 
@@ -146,13 +149,48 @@ pub(super) fn toggle_otg(shell: &mut Shell) {
     let want = !on;
     if cfg!(test) || std::fs::write(OTG_PORT, if want { "dual" } else { "sink" }).is_ok() {
         shell.dev.otg = Some(want);
+        let _ = crate::sys::write_pref("otg", if want { "on\n" } else { "off\n" });
+    }
+}
+
+/// Сохранённый выбор: Some(true) «on», Some(false) «off», None — не выбирали (как решит ядро).
+fn saved_otg() -> Option<bool> {
+    match crate::sys::read_pref("otg").trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Вызвать при старте оболочки: порт сразу получает выбор владельца, не дожидаясь шторки.
+pub fn restore_otg_at_start(shell: &mut Shell) {
+    let actual = read_otg();
+    shell.dev.otg = restore_otg(shell, actual);
+}
+
+/// Один раз за сессию вернуть порту выбор владельца, если ядро поставило другое.
+fn restore_otg(shell: &mut Shell, actual: Option<bool>) -> Option<bool> {
+    if shell.dev.otg_restored || actual.is_none() {
+        return actual;
+    }
+    shell.dev.otg_restored = true;
+    match saved_otg() {
+        Some(want) if Some(want) != actual => {
+            if cfg!(test) || std::fs::write(OTG_PORT, if want { "dual" } else { "sink" }).is_ok() {
+                Some(want)
+            } else {
+                actual
+            }
+        }
+        _ => actual,
     }
 }
 
 pub(super) fn poll(shell: &mut Shell) -> bool {
     let saver = crate::sys::pref_flag("battery-saver");
     let mode = ringer_mode(shell);
-    let otg = if cfg!(test) { shell.dev.otg } else { read_otg() };
+    let actual = if cfg!(test) { shell.dev.otg } else { read_otg() };
+    let otg = restore_otg(shell, actual);
     let ch = saver != shell.dev.saver || mode != shell.dev.mode || otg != shell.dev.otg;
     shell.dev.saver = saver;
     shell.dev.mode = mode;
@@ -279,6 +317,21 @@ mod tests {
         assert_eq!(s.dev.otg, Some(true));
         let t = tiles(&s).into_iter().find(|t| t.id == Tile::Otg).unwrap();
         assert_eq!((t.on, t.sub.as_str()), (true, "Вкл"));
+    }
+
+    #[test]
+    fn otg_choice_restored_once_after_boot() {
+        let _lock = env_lock();
+        let _g = CfgGuard::enter("otg");
+        let mut s = sh();
+        assert!(crate::sys::write_pref("otg", "off\n"));
+        // ядро после загрузки поставило dual
+        assert_eq!(restore_otg(&mut s, Some(true)), Some(false));
+        assert!(s.dev.otg_restored);
+        // дальше владелец сам включил — второй раз не перебиваем
+        assert_eq!(restore_otg(&mut s, Some(true)), Some(true));
+        let mut s2 = sh();
+        assert_eq!(restore_otg(&mut s2, None), None, "нет порта — ничего");
     }
 
     #[test]

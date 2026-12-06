@@ -2,6 +2,7 @@
 // /sys/class/{backlight,leds,power_supply} (атрибуты), /proc. Никакого debugfs.
 use std::fs;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,13 +167,58 @@ fn apply_watch(s: &mut Status, w: &n9_sys::Status, audio: bool) {
     }
 }
 
+/// Шторка открыта: поля шторки (hotspot, DnD, кофеин, память…) дочитываем с таким шагом.
+const EXTRAS_EVERY: Duration = Duration::from_secs(3);
+/// Экран включён, шторка закрыта: батарея из sysfs с таким шагом.
+const CHEAP_EVERY: Duration = Duration::from_secs(30);
+
+/// Будильник потока статуса. Главный поток зовёт его, когда открылась или закрылась шторка
+/// и когда включился или погас экран: поток спит без тайм-аута и сам этого не заметит.
+pub struct StatusNudge {
+    screen: Arc<AtomicBool>,
+    efd: Arc<n9_sys::eventfd::EventFd>,
+}
+
+impl StatusNudge {
+    /// Экран включился (сразу перечитать батарею и прочее) или погас (перестать опрашивать).
+    pub fn screen(&self, on: bool) {
+        self.screen.store(on, Ordering::Relaxed);
+        self.efd.signal();
+    }
+    /// Шторка открылась или закрылась (флаг `fast` уже выставлен).
+    pub fn shade(&self) {
+        self.efd.signal();
+    }
+}
+
+/// Сколько потоку статуса спать до следующего опроса; `None` — без тайм-аута
+/// (будят только события n9-sys и `StatusNudge`). Погашенный экран не опрашиваем вовсе:
+/// раньше поток просыпался раз в секунду всегда (аудит 07.12, п. 5).
+fn status_wait(screen_on: bool, fast: bool, since_cheap: Duration, since_extras: Duration) -> Option<Duration> {
+    if !screen_on {
+        None
+    } else if fast {
+        Some(EXTRAS_EVERY.saturating_sub(since_extras))
+    } else {
+        Some(CHEAP_EVERY.saturating_sub(since_cheap))
+    }
+}
+
+/// Ждать готовности любого из fd или тайм-аута (`None` — без тайм-аута).
+fn wait_fds(fds: &[std::os::fd::RawFd], wait: Option<Duration>) {
+    let mut p: Vec<libc::pollfd> = fds.iter().map(|&fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 }).collect();
+    let ms = wait.map_or(-1, |d| d.as_millis().min(i32::MAX as u128) as i32);
+    unsafe { libc::poll(p.as_mut_ptr(), p.len() as libc::nfds_t, ms) };
+}
+
 /// Фоновое состояние. Строка состояния — по событиям n9-sys (без процессов и таймеров).
 /// Пока открыта шторка (fast) — раз в 3 с дочитываем поля шторки (hotspot, DnD, кофеин, память…).
-/// В простое (шторка закрыта) поток раз в 30 с читает только батарею из sysfs; новые процессы не запускаются.
-/// Если n9-sys не поднялся (нет системной шины), запасной путь: прежний опрос раз в 30 с, но без полей шторки.
-/// wake вызывается только при реальном изменении.
-pub fn start_poller(fast: Arc<std::sync::atomic::AtomicBool>, wake: impl Fn() + Send + 'static) -> Arc<Mutex<Status>> {
-    use std::sync::atomic::Ordering;
+/// Экран включён, шторка закрыта: раз в 30 с только батарея из sysfs; новые процессы не запускаются.
+/// Экран погашен: таймера нет, события n9-sys копим без пробуждения главного потока; при
+/// включении экрана (`StatusNudge::screen`) сразу перечитываем.
+/// Если n9-sys не поднялся (нет системной шины), запасной путь: тот же шаг опроса, но без полей шторки.
+/// wake вызывается только при реальном изменении и только при включённом экране.
+pub fn start_poller(fast: Arc<AtomicBool>, wake: impl Fn() + Send + 'static) -> (Arc<Mutex<Status>>, StatusNudge) {
     let watcher = if std::env::var_os("N9_SYS_POLL").is_some() { None } else { n9_sys::Watcher::start(n9_sys::Config::default()).ok() };
     // события громкости n9-sys идут из `pactl subscribe`; нет pactl — громкость только из опроса шторки
     let audio_ok = watcher.is_some() && Command::new("pactl").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -185,49 +231,64 @@ pub fn start_poller(fast: Arc<std::sync::atomic::AtomicBool>, wake: impl Fn() + 
     read_extras(&mut first);
     let st = Arc::new(Mutex::new(first));
     let st2 = st.clone();
+    let screen = Arc::new(AtomicBool::new(true));
+    let efd = Arc::new(n9_sys::eventfd::EventFd::new().expect("eventfd"));
+    let nudge = StatusNudge { screen: screen.clone(), efd: efd.clone() };
     std::thread::Builder::new()
         .name("n9-status".into())
         .spawn(move || {
-            let mut n = 0u32;
+            use std::os::fd::AsRawFd;
+            let mut fds = vec![efd.as_raw_fd()];
+            if let Some(w) = &watcher {
+                fds.push(w.fd());
+            }
+            let mut cheap_at = std::time::Instant::now();
+            let mut extras_at = cheap_at;
             let mut was_fast = false;
+            let mut was_screen = true;
             loop {
-                let ev = match &watcher {
-                    Some(w) => w.recv_timeout(Duration::from_secs(1)).map(|_| w.drain()).map(|_| w.snapshot()),
-                    None => {
-                        std::thread::sleep(Duration::from_secs(1));
-                        None
-                    }
-                };
-                n += 1;
-                let f = fast.load(Ordering::Relaxed);
+                let on = screen.load(Ordering::Relaxed);
+                let f = on && fast.load(Ordering::Relaxed);
+                wait_fds(&fds, status_wait(on, f, cheap_at.elapsed(), extras_at.elapsed()));
+                efd.clear();
+                let ev = watcher.as_ref().and_then(|w| w.drain().map(|_| w.snapshot()));
+                let on = screen.load(Ordering::Relaxed);
+                let f = on && fast.load(Ordering::Relaxed);
                 let mut s = st2.lock().unwrap().clone();
                 if let Some(ws) = &ev {
                     apply_watch(&mut s, ws, audio_ok);
                 }
                 // шторка только что открылась — сразу свежие поля, дальше раз в 3 с
-                if f && (!was_fast || n % 3 == 0) {
+                if f && (!was_fast || extras_at.elapsed() >= EXTRAS_EVERY) {
                     if watcher.is_none() {
                         read_bar_spawned(&mut s);
                     }
                     read_cheap(&mut s);
                     read_extras(&mut s);
-                } else if n % 30 == 0 {
+                    extras_at = std::time::Instant::now();
+                    cheap_at = extras_at;
+                } else if on && (!was_screen || cheap_at.elapsed() >= CHEAP_EVERY) {
+                    // экран только что включился — батарея могла уйти за время сна
                     read_cheap(&mut s);
                     if watcher.is_none() {
                         read_bar_spawned(&mut s);
                     }
+                    cheap_at = std::time::Instant::now();
                 }
                 was_fast = f;
+                was_screen = on;
                 let mut g = st2.lock().unwrap();
                 if *g != s {
                     *g = s;
                     drop(g);
-                    wake();
+                    if on {
+                        wake();
+                    }
                 }
             }
         })
         .ok();
-    st
+    (st, nudge)
 }
 
 pub fn set_wifi(on: bool) {
@@ -494,6 +555,20 @@ pub fn showing_desktop() -> bool {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn status_wait_sleeps_while_dark() {
+        let s = Duration::from_secs;
+        // экран погашен: без тайм-аута, что бы ни было со шторкой
+        assert_eq!(status_wait(false, false, s(100), s(100)), None);
+        assert_eq!(status_wait(false, true, s(100), s(100)), None);
+        // шторка открыта: до следующего чтения полей шторки
+        assert_eq!(status_wait(true, true, s(0), s(1)), Some(s(2)));
+        assert_eq!(status_wait(true, true, s(0), s(5)), Some(s(0)));
+        // экран включён, шторка закрыта: батарея раз в 30 с, а не раз в секунду
+        assert_eq!(status_wait(true, false, s(10), s(0)), Some(s(20)));
+        assert_eq!(status_wait(true, false, s(31), s(0)), Some(s(0)));
+    }
 
     #[test]
     fn watch_maps_bar_and_keeps_shade_fields() {

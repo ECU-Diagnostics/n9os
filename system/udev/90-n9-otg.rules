@@ -1,0 +1,3 @@
+# Плитка OTG в шторке (n9-shell, qs_dev.rs) пишет port_type от пользователя: dual = хост с переходником, sink = только заряд.
+# Ставить в /etc/udev/rules.d/. Выбор хранит оболочка (~/.config/n9/otg) и возвращает после загрузки.
+SUBSYSTEM=="typec", KERNEL=="port0", RUN+="/bin/sh -c 'chgrp wheel /sys%p/port_type && chmod 0664 /sys%p/port_type'"

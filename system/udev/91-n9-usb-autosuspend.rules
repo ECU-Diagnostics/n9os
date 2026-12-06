@@ -1,0 +1,4 @@
+# 07.12: контроллер USB (dwc3-qcom) по умолчанию power/control=on и не засыпает даже без кабеля:
+# держит usb30_prim_gdsc и часы gcc_usb30_*, из-за этого чип во сне не доходит до CXSD.
+# С auto: без кабеля suspended, CXSD и DDR во сне работают (проба rtcwake 60 с: 58 с в CXSD).
+ACTION=="add|change", SUBSYSTEM=="platform", KERNEL=="a600000.usb", ATTR{power/control}="auto"
