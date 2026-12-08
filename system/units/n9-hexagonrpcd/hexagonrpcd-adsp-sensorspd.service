@@ -1,0 +1,16 @@
+# n9 07.12: копия пакетного юнита без Conflicts/Before=suspend.target (зависимости нельзя сбросить drop-in). Демон остаётся на время сна: иначе ADSP не засыпает и чип не доходит до CXSD.
+[Unit]
+Description=Server for FastRPC remote procedure calls from Qualcomm ADSP - sensorspd
+# This service shouldn't be run on devices with an SDSP
+ConditionPathExists=!/dev/fastrpc-sdsp
+ConditionPathExists=/dev/fastrpc-adsp
+
+[Service]
+ExecStart=/usr/bin/hexagonrpcd -f /dev/fastrpc-adsp -d adsp -s
+Restart=always
+RestartSec=3
+User=fastrpc
+Group=fastrpc
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,321 @@
+qcom_pm6150_charger: count capacity from the QG FIFO current
+
+Applies on top of patch 0037 (PM6150 charger and fuel gauge driver).
+
+--- a/drivers/power/supply/qcom_pm6150_charger.c
++++ b/drivers/power/supply/qcom_pm6150_charger.c
+@@ -15,8 +15,10 @@
+  *
+  *  - report USB input and battery state through the power supply class
+  *    (voltage and current come from the QG ADC, temperature from the
+- *    battery NTC, and capacity is estimated from the open-circuit voltage
+- *    with the monitored battery's OCV tables);
++ *    battery NTC; capacity is counted from the battery current (coulomb
++ *    counting over the QG FIFO, which keeps averaging during suspend) and
++ *    only seeded and gently corrected from the open-circuit voltage with
++ *    the monitored battery's OCV tables, when the battery has rested);
+  *  - at probe time, check the float voltage and fast-charge current against
+  *    the monitored battery's limits, and lower them if they are above;
+  *  - act as a software thermal backstop like the CAF SW_THERM_REGULATION_WA
+@@ -31,10 +33,13 @@
+ #include <linux/bits.h>
+ #include <linux/devm-helpers.h>
+ #include <linux/iio/consumer.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
+ #include <linux/workqueue.h>
+@@ -89,6 +94,18 @@
+ #define  QG_BATTERY_PRESENT		BIT(0)
+ #define QG_LAST_ADC_V			0xc0
+ #define QG_LAST_ADC_I			0xc2
++/* QG FIFO: 8 voltage then 8 current samples, each averaged over ~75 s,
++ * filled by the QG hardware also while the SoC sleeps. */
++#define QG_FIFO_V0			0x90
++#define QG_FIFO_I0			0xa0
++#define QG_FIFO_LEN			8
++
++/* Coulomb counter corrections */
++#define CC_REST_UA		40000	/* every FIFO sample below: battery at rest */
++#define CC_REST_AFTER_CHG_NS	(30ULL * 60 * NSEC_PER_SEC)	/* surface charge */
++#define CC_ANCHOR_EVERY_NS	(10ULL * 60 * NSEC_PER_SEC)
++#define CC_LOW_OCV_UV		3580000	/* below: follow the voltage down */
++#define CC_FIFO_FAIL_MAX	10	/* then fall back to the voltage */
+ 
+ enum {
+ 	CHG_INHIBIT = 0,
+@@ -134,6 +151,13 @@
+ 	int rbat_uohm;
+ 	int ocv_filt_uv;		/* filtered OCV estimate, 0 = none */
+ 	int last_capacity;
++	bool cc_valid;
++	s64 cc_uah;			/* counted remaining charge */
++	s64 cc_full_uah;
++	u64 cc_ts_ns;			/* boottime of the last integration */
++	u64 cc_anchor_ns;		/* boottime of the last OCV correction */
++	u64 unplug_ns;			/* boottime of the last unplug */
++	int cc_fifo_fail;
+ 	bool last_online;
+ 	int last_status;
+ 	bool usb_suspended_by_us;
+@@ -234,9 +258,67 @@
+ 	return clamp(DIV_ROUND_CLOSEST(ocv_uv - 3400000, 9500), 0, 100);
+ }
+ 
++/*
++ * Mean battery current (QG sign: positive = discharge) and voltage over the
++ * QG FIFO, and whether every current sample shows a battery at rest.
++ */
++static int pm6150_qg_fifo(struct pm6150_chg *chg, int *i_ua, int *v_uv,
++			  bool *rest)
++{
++	__le16 vraw[QG_FIFO_LEN], iraw[QG_FIFO_LEN];
++	__le16 v2[QG_FIFO_LEN], i2[QG_FIFO_LEN];
++	s64 isum = 0, vsum = 0, ua;
++	int k, ret, tries;
++
++	/*
++	 * The hardware may update a sample between our byte reads: read
++	 * twice and accept only two identical snapshots.
++	 */
++	for (tries = 0; tries < 3; tries++) {
++		ret = regmap_bulk_read(chg->regmap, chg->qg_base + QG_FIFO_V0,
++				       vraw, sizeof(vraw));
++		if (!ret)
++			ret = regmap_bulk_read(chg->regmap,
++					       chg->qg_base + QG_FIFO_I0,
++					       iraw, sizeof(iraw));
++		if (!ret)
++			ret = regmap_bulk_read(chg->regmap,
++					       chg->qg_base + QG_FIFO_V0,
++					       v2, sizeof(v2));
++		if (!ret)
++			ret = regmap_bulk_read(chg->regmap,
++					       chg->qg_base + QG_FIFO_I0,
++					       i2, sizeof(i2));
++		if (ret)
++			return ret;
++		if (!memcmp(vraw, v2, sizeof(v2)) && !memcmp(iraw, i2, sizeof(i2)))
++			break;
++	}
++	if (tries == 3)
++		return -EAGAIN;
++
++	*rest = true;
++	for (k = 0; k < QG_FIFO_LEN; k++) {
++		ua = div_s64((s64)sign_extend32(le16_to_cpu(iraw[k]), 15) *
++			     (chg->qg_10a ? 305176 : 152588), 1000);
++		if (abs(ua) >= CC_REST_UA)
++			*rest = false;
++		isum += ua;
++		vsum += div_u64(194637ULL * le16_to_cpu(vraw[k]), 1000);
++	}
++	*i_ua = (int)div_s64(isum, QG_FIFO_LEN);
++	*v_uv = (int)div_s64(vsum, QG_FIFO_LEN);
++	/* Empty FIFO after a PMIC reset, or garbage: not a battery */
++	if (*v_uv < 3000000 || *v_uv > 4600000)
++		return -ENODATA;
++	return 0;
++}
++
+ static int pm6150_capacity(struct pm6150_chg *chg, bool online, int status)
+ {
+-	int vbat, ibat, ocv, cap;
++	int vbat, ibat, ocv, cap, fifo_i, fifo_v;
++	u64 now = ktime_get_boottime_ns();
++	bool rest, fifo_ok = false;
+ 
+ 	if (pm6150_vbat_uv(chg, &vbat) || pm6150_ibat_ua(chg, &ibat))
+ 		return chg->last_capacity >= 0 ? chg->last_capacity : -EIO;
+@@ -249,7 +331,107 @@
+ 	else
+ 		chg->ocv_filt_uv += (ocv - chg->ocv_filt_uv) / 4;
+ 
+-	cap = pm6150_ocv_to_capacity(chg, chg->ocv_filt_uv);
++	if (!chg->cc_full_uah)
++		chg->cc_full_uah = chg->info && chg->info->charge_full_design_uah > 0 ?
++				   chg->info->charge_full_design_uah : 4000000;
++
++	if (!chg->cc_valid) {
++		/*
++		 * Seed from the voltage once, then count the current. The
++		 * FIFO means are steadier than one instantaneous V/I pair.
++		 */
++		int seed = chg->ocv_filt_uv;
++
++		fifo_ok = !pm6150_qg_fifo(chg, &fifo_i, &fifo_v, &rest);
++		if (fifo_ok)
++			seed = fifo_v +
++			       (int)div_s64((s64)fifo_i * chg->rbat_uohm, 1000000);
++		cap = pm6150_ocv_to_capacity(chg, seed);
++		chg->cc_uah = div_s64((s64)cap * chg->cc_full_uah, 100);
++		chg->cc_ts_ns = now;
++		chg->cc_anchor_ns = now;
++		chg->cc_valid = true;
++	} else if (pm6150_qg_fifo(chg, &fifo_i, &fifo_v, &rest)) {
++		/* Keep cc_ts: the next good read integrates the whole gap */
++		if (++chg->cc_fifo_fail >= CC_FIFO_FAIL_MAX) {
++			if (chg->cc_fifo_fail == CC_FIFO_FAIL_MAX)
++				dev_warn(chg->dev,
++					 "QG FIFO unreadable, capacity from voltage\n");
++			cap = pm6150_ocv_to_capacity(chg, chg->ocv_filt_uv);
++			chg->cc_uah = div_s64((s64)cap * chg->cc_full_uah, 100);
++			chg->cc_ts_ns = now;
++		}
++	} else {
++		fifo_ok = true;
++		chg->cc_fifo_fail = 0;
++		/*
++		 * The FIFO mean is a moving average of the battery current,
++		 * so integrating it gives the true charge, also across
++		 * suspend (boottime counts it, the FIFO keeps filling).
++		 */
++		s64 dt_ms = div_u64(now - chg->cc_ts_ns, NSEC_PER_MSEC);
++
++		chg->cc_uah -= div_s64((s64)fifo_i * dt_ms, 3600000);
++		chg->cc_ts_ns = now;
++
++		/*
++		 * After ~10 min at rest (e.g. a suspend) the voltage is the
++		 * OCV: pull the count a quarter of the way towards the OCV
++		 * table. Not on USB (the charger holds the voltage) and not
++		 * soon after charging (surface charge).
++		 */
++		if (rest && !online && status != POWER_SUPPLY_STATUS_FULL &&
++		    now - chg->unplug_ns > CC_REST_AFTER_CHG_NS &&
++		    now - chg->cc_anchor_ns > CC_ANCHOR_EVERY_NS) {
++			int rest_ocv = fifo_v +
++				(int)div_s64((s64)fifo_i * chg->rbat_uohm, 1000000);
++			s64 target = div_s64((s64)pm6150_ocv_to_capacity(chg, rest_ocv) *
++					     chg->cc_full_uah, 100);
++
++			dev_dbg(chg->dev, "rest OCV %d uV: %lld -> %lld uAh\n",
++				rest_ocv, chg->cc_uah, target);
++			chg->cc_uah += div_s64(target - chg->cc_uah, 4);
++			chg->cc_anchor_ns = now;
++		}
++	}
++
++	/*
++	 * Terminated at the full float voltage: the battery is full. A float
++	 * lowered by JEITA terminates earlier, so check the voltage.
++	 */
++	if (status == POWER_SUPPLY_STATUS_FULL) {
++		int fv = chg->info && chg->info->constant_charge_voltage_max_uv > 0 ?
++			 chg->info->constant_charge_voltage_max_uv : 4350000;
++
++		/* At the moment of termination, or still near the float */
++		if ((chg->last_status == POWER_SUPPLY_STATUS_CHARGING &&
++		     chg->ocv_filt_uv >= fv - 150000) || vbat >= fv - 100000)
++			chg->cc_uah = chg->cc_full_uah;
++	}
++
++	/*
++	 * Near empty the OCV table is steep and reliable, and a worn battery
++	 * empties before the count says so: follow the voltage downwards at
++	 * once so that userspace still sees the low levels before UVLO.
++	 */
++	if (fifo_ok && !online) {
++		int focv = fifo_v +
++			   (int)div_s64((s64)fifo_i * chg->rbat_uohm, 1000000);
++
++		if (focv < CC_LOW_OCV_UV) {
++			s64 low = div_s64((s64)pm6150_ocv_to_capacity(chg, focv) *
++					  chg->cc_full_uah, 100);
++
++			/* at most 1 % per poll: no cliff from one bad reading */
++			if (low < chg->cc_uah)
++				chg->cc_uah = max(low, chg->cc_uah -
++						  div_s64(chg->cc_full_uah, 100));
++		}
++	}
++	chg->cc_uah = clamp_t(s64, chg->cc_uah, 0, chg->cc_full_uah);
++
++	cap = (int)div64_s64(chg->cc_uah * 100 + chg->cc_full_uah / 2,
++			     chg->cc_full_uah);
+ 
+ 	if (status == POWER_SUPPLY_STATUS_FULL)
+ 		cap = 100;
+@@ -423,6 +605,8 @@
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+ 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
+ 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+ 	POWER_SUPPLY_PROP_VOLTAGE_OCV,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+@@ -494,6 +678,18 @@
+ 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+ 		ret = pm6150_vbat_uv(chg, &val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		mutex_lock(&chg->lock);
++		val->intval = chg->cc_valid ? (int)chg->cc_uah : 0;
++		ret = chg->cc_valid ? 0 : -ENODATA;
++		mutex_unlock(&chg->lock);
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		mutex_lock(&chg->lock);
++		val->intval = (int)chg->cc_full_uah;
++		ret = chg->cc_full_uah ? 0 : -ENODATA;
++		mutex_unlock(&chg->lock);
++		break;
+ 	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
+ 		mutex_lock(&chg->lock);
+ 		val->intval = chg->ocv_filt_uv;
+@@ -611,9 +807,11 @@
+ 
+ 	pm6150_thermal_backstop(chg, online);
+ 
+-	/* Re-estimate quickly after a plug or unplug */
++	/* Re-estimate the OCV quickly after a plug or unplug */
+ 	if (online != chg->last_online)
+ 		chg->ocv_filt_uv = 0;
++	if (!online && chg->last_online)
++		chg->unplug_ns = ktime_get_boottime_ns();
+ 
+ 	cap = pm6150_capacity(chg, online, status);
+ 	changed = online != chg->last_online || status != chg->last_status;
+@@ -702,6 +900,8 @@
+ 	chg->last_capacity = -1;
+ 	chg->last_status = -1;
+ 	mutex_init(&chg->lock);
++	/* No OCV corrections in the first half hour: we may come off a charge */
++	chg->unplug_ns = ktime_get_boottime_ns();
+ 
+ 	chg->regmap = dev_get_regmap(dev->parent, NULL);
+ 	if (!chg->regmap)
+@@ -800,6 +1000,18 @@
+ 	}
+ }
+ 
++/* Count the suspend right away, while the FIFO still holds only rest data */
++static int pm6150_resume(struct device *dev)
++{
++	struct pm6150_chg *chg = dev_get_drvdata(dev);
++
++	if (chg)
++		mod_delayed_work(system_percpu_wq, &chg->work, 0);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pm6150_pm_ops, NULL, pm6150_resume);
++
+ static const struct of_device_id pm6150_chg_of_match[] = {
+ 	{ .compatible = "qcom,pm6150-charger" },
+ 	{ }
+@@ -810,6 +1022,7 @@
+ 	.driver = {
+ 		.name = "qcom-pm6150-charger",
+ 		.of_match_table = pm6150_chg_of_match,
++		.pm = pm_sleep_ptr(&pm6150_pm_ops),
+ 	},
+ 	.probe = pm6150_probe,
+ 	.remove = pm6150_remove,

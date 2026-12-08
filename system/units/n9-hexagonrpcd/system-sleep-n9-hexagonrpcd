@@ -1,0 +1,5 @@
+#!/bin/sh
+# hexagonrpcd (Conflicts=suspend.target) останавливается при засыпании и сам не поднимается:
+# датчики умирают после первого сна. После пробуждения запускаем снова.
+[ "$1" = post ] && systemctl start --no-block hexagonrpcd-adsp-rootpd.service hexagonrpcd-adsp-sensorspd.service
+exit 0

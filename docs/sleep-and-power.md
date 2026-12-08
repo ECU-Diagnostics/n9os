@@ -237,8 +237,18 @@ Two things were keeping the SoC out of deep sleep, and neither was the ADSP:
 An earlier test that stopped the ADSP remoteproc during suspend was run with a cable attached and deep idle off, so
 it proved nothing. Stopping and restarting the ADSP remoteproc itself is safe on this kernel.
 
-Sleep current over a night on battery is the next measurement. OTG host mode after the controller has suspended is
-not verified yet.
+Two more things were needed after that:
+
+- **The sensor daemons stopped before every suspend.** The packaged `hexagonrpcd-adsp-rootpd` and
+  `hexagonrpcd-adsp-sensorspd` units carry `Conflicts=suspend.target`, so systemd stopped them on the way into sleep,
+  and the ADSP stayed awake and held CX. Copies of the units without that dependency, plus a `system-sleep` hook that
+  restarts them on resume, are in `system/units/n9-hexagonrpcd/`. The first suspend after boot still does not reach
+  CXSD; the second and later ones do.
+- **Measuring.** The PMIC QG keeps an 8-entry FIFO of battery voltage and current (`qg_base + 0x90` and `+ 0xa0`), each
+  entry averaged over about 75 s, and fills it during suspend too. `n9-autosleep` now logs it on every resume.
+
+Night of 7-8 December on battery: an 18.5 h suspend at a flat **15 mA** (about 0.4 %/h, CXSD for the whole night).
+The first suspend after boot, which does not reach CXSD, draws 34 mA. Awake with the screen off: about 76 mA.
 
 ---
 
@@ -266,9 +276,13 @@ Checks on 24 October:
 - The driver does not report `charge_now`/`charge_full` (only design values), so upower shows 0 Wh and no time estimate.
   A patch adding `charge_full` (= design) and `charge_now` (= capacity x design / 100) was written and built; it was
   **not tested on hardware**.
-- The fuel gauge percentage is computed from voltage (open-circuit voltage corrected by current x resistance with five
-  temperature tables from the stock configuration, 170 mohm internal resistance, 4000 mAh design capacity). There is
-  no coulomb counter, so the percentage wanders under load. Measured: a unit of percentage corresponds to between 2 and
+- Until 8 December the fuel gauge percentage was computed from voltage only (open-circuit voltage corrected by current
+  x resistance with five temperature tables from the stock configuration, 4000 mAh design capacity). After a wake-up
+  it dropped 4-5 points within a minute and the monotonic rule kept the dip. `kernel/patches-live/08-pm6150-coulomb-counter.patch`
+  replaces that with a coulomb counter: the mean of the QG FIFO current is integrated over boottime (so suspend is
+  counted), the voltage only seeds the count, pulls it a quarter of the way after at least 10 min at rest off USB, and
+  takes over near empty (below about 3.58 V, at most 1 % per poll). `charge_now` and `charge_full` are reported.
+  Earlier notes: without a counter the percentage wandered under load. Measured: a unit of percentage corresponds to between 2 and
   159 mAh; mid-scale it falls 2-3x faster than the real current implies, at the end slower; full capacity by the counter
   is about 3300 mAh of 4000.
 - The PMIC RTC is read-only (stock behaviour); keep time with NTP.

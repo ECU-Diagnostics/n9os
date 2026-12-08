@@ -52,6 +52,14 @@ wake_screen() {
 }
 
 off_since=0
+# Буфер измерителя PM6150 (QG, 0x48a0..0x48af): 8 средних токов батареи по ~75 с каждый,
+# пишется и во сне. Знак: плюс — разряд. Цена деления 152,588 мкА. Порядок — по кругу, не по времени.
+qg_fifo() {
+	awk '/^48a[0-9a-f]:/ { b[n++] = strtonum("0x" $2) }
+	END { for (i = 0; i + 1 < n; i += 2) { v = b[i] + 256 * b[i + 1]; if (v > 32767) v -= 65536; printf "%d ", v * 152.588 / 1000 } }' \
+		/sys/kernel/debug/regmap/0-00/registers 2>/dev/null
+}
+
 while :; do
 	sleep 10
 	now=$(cut -d. -f1 /proc/uptime)
@@ -64,7 +72,9 @@ while :; do
 	c0=$(pwr_count)
 	cap=$(cat /sys/class/power_supply/pm6150-battery/capacity 2>/dev/null)
 	t0=$(date +%s)
-	log "сплю (экран погашен $((now - off_since)) с, заряд $cap%)"
+	# процент считается по напряжению и после сна врёт: пишем ещё напряжение покоя и ток
+	ocv=$(cat /sys/class/power_supply/pm6150-battery/voltage_ocv 2>/dev/null); ua=$(cat /sys/class/power_supply/pm6150-battery/current_now 2>/dev/null)
+	log "сплю (экран погашен $((now - off_since)) с, заряд $cap%, ocv $((${ocv:-0} / 1000)) мВ, ток $((${ua:-0} / 1000)) мА)"
 	s0=$(stats)
 	systemctl suspend
 	# systemctl suspend возвращается сразу: ждём, пока счётчик сна сменится (сон прошёл или сорвался)
@@ -80,6 +90,8 @@ while :; do
 	else
 		why=другое
 	fi
-	log "проснулся: $why, прошло $((t1 - t0)) с, заряд $cap% -> $cap1%"
+	ocv1=$(cat /sys/class/power_supply/pm6150-battery/voltage_ocv 2>/dev/null)
+	log "ток батареи за последние ~10 мин, мА (по 75 с, плюс — разряд): $(qg_fifo)"
+	log "проснулся: $why, прошло $((t1 - t0)) с, заряд $cap% -> $cap1%, ocv $((${ocv:-0} / 1000)) -> $((${ocv1:-0} / 1000)) мВ"
 	off_since=0
 done
