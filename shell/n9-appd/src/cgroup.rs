@@ -50,6 +50,13 @@ pub fn scope_instance(unit: &str) -> Option<&str> {
     unit.strip_prefix("app-")?.strip_suffix(".scope")?.rsplit_once('-').map(|(_, i)| i)
 }
 
+/// Процесс `pid` в этой группе (cgroup.procs).
+pub fn has_pid(dir: &Path, pid: i32) -> bool {
+    std::fs::read_to_string(dir.join("cgroup.procs"))
+        .map(|s| s.lines().any(|l| l.trim().parse::<i32>().ok() == Some(pid)))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone)]
 pub struct Scope {
     pub unit: String,

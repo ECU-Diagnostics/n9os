@@ -211,9 +211,16 @@ struct TopEnt {
     info: Top,
 }
 
+/// Сколько ждать, пока смахнутое окно закроется само. Qt закрывается до секунды, браузер дольше.
+const CLOSE_GRACE: Duration = Duration::from_millis(5000);
+
 struct Wm {
     /// Когда кнопка «Закрыть» последний раз закрыла окно (защита от двойного тапа).
     last_close: Option<Instant>,
+    /// Смахнутые в задачах окна: id и когда попросили закрыться. Окно, отказавшееся
+    /// закрыться (терминал с работающей программой, «Сохранить?»), возвращается в задачи:
+    /// иначе оно живёт невидимым, и его уже не найти и не закрыть.
+    closing: Vec<(u64, Instant)>,
     registry: RegistryState,
     seat_state: SeatState,
     output: OutputState,
@@ -784,10 +791,12 @@ impl Wm {
                         }
                     }
                 }
-                Action::CloseTop(i) => {
-                    if let Some(t) = self.tops.get_mut(i) {
+                Action::CloseTop(id) => {
+                    if let Some(t) = self.tops.iter_mut().find(|t| t.info.id == id) {
                         t.info.hidden = true;
                         t.h.close();
+                        self.closing.retain(|(c, _)| *c != id);
+                        self.closing.push((id, Instant::now()));
                     }
                 }
                 Action::CloseActive => {
@@ -858,6 +867,36 @@ impl Wm {
                     self.status_nudge.shade();
                 }
             }
+        }
+    }
+
+    /// Срок ближайшей проверки смахнутых окон (для таймаута главного цикла).
+    fn closing_deadline(&self) -> Option<Instant> {
+        self.closing.iter().map(|(_, t)| *t + CLOSE_GRACE).min()
+    }
+
+    /// Окно, не закрывшееся за CLOSE_GRACE, снова показать в задачах.
+    fn reap_closing(&mut self, now: Instant) {
+        if self.closing.is_empty() {
+            return;
+        }
+        let mut back = false;
+        let tops = &mut self.tops;
+        self.closing.retain(|(id, at)| {
+            let Some(t) = tops.iter_mut().find(|t| t.info.id == *id) else {
+                return false; // закрылось — забыть
+            };
+            if now.duration_since(*at) < CLOSE_GRACE {
+                return true;
+            }
+            eprintln!("n9-shell: окно {} ({}) не закрылось — снова в задачах", id, t.info.app_id);
+            // Предзапущенное (префикс) остаётся скрытым; обычное окно — снова в задачах.
+            t.info.hidden = t.info.app_id.starts_with(prelaunch::PREFIX);
+            back = true;
+            false
+        });
+        if back {
+            self.sync_tops();
         }
     }
 
@@ -1194,6 +1233,7 @@ fn main() {
     };
     let mut wm = Wm {
         last_close: None,
+        closing: Vec::new(),
         registry: RegistryState::new(&globals),
         seat_state: SeatState::new(&globals, &qh),
         output: OutputState::new(&globals, &qh),
@@ -1329,6 +1369,7 @@ fn main() {
             s.tick(&mut wm.shell, Instant::now());
         }
         wm.pump();
+        wm.reap_closing(Instant::now());
         let _ = eq.flush();
 
         // 16 мс только на живую работу видимого слоя. Спрятанная шторка с D_SHADE таймаут не держит.
@@ -1337,7 +1378,7 @@ fn main() {
         let busy = wm.shell.anim_mask() != 0;
         let visible_dirty = wm.surfs.iter().any(|s| !s.parked && s.waiting.is_none() && wm.shell.dirty & s.kind.bit() != 0);
         let warm = wm.warm_pending() && !wm.finger && wm.screen_on;
-        let deadline_ms = wm.shell.next_deadline().into_iter().chain(soak.as_ref().and_then(|s| s.deadline())).min().map(|d| d.saturating_duration_since(Instant::now()).as_millis() as i32 + 5);
+        let deadline_ms = wm.shell.next_deadline().into_iter().chain(soak.as_ref().and_then(|s| s.deadline())).chain(wm.closing_deadline()).min().map(|d| d.saturating_duration_since(Instant::now()).as_millis() as i32 + 5);
         let mut timeout = idle_timeout_ms(wm.screen_on, busy, warm, visible_dirty, deadline_ms, clock_ms);
         // Шторка открыта: разбудить к on_poll, иначе в простое спим до минутной стрелки.
         if wm.screen_on && wm.shell.shade_open() {

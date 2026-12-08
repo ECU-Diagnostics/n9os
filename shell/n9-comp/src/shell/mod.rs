@@ -415,6 +415,32 @@ pub fn ftm_close(state: &mut N9State, surface: &WlSurface) {
     let Some(idx) = find_window(state, surface) else {
         return;
     };
+    // Фоновое приложение n9-appd морозит (cgroup.freeze) и просит не слать ему событий:
+    // такое не прочтёт просьбу закрыться никогда. Сначала снять «тишину» и попросить
+    // n9-appd разморозить его и не морозить, пока закрывается; close ляжет в сокет и
+    // будет прочитан сразу после разморозки.
+    let pid = crate::quiet::surface_pid(surface);
+    if pid > 0 {
+        // как в ftm_activate: отложенные за «тишину» configure догнать сейчас
+        if crate::quiet::remove(pid) {
+            release_quiet(state, &[pid]);
+        }
+        std::thread::spawn(move || {
+            let r = zbus::blocking::Connection::session().and_then(|c| {
+                c.call_method(
+                    Some("org.n9os.AppManager"),
+                    "/org/n9os/AppManager",
+                    Some("org.n9os.AppManager"),
+                    "ClosingPid",
+                    &(pid,),
+                )
+                .map(|_| ())
+            });
+            if let Err(e) = r {
+                eprintln!("n9-comp: n9-appd ClosingPid({pid}): {e}");
+            }
+        });
+    }
     if let Some(toplevel) = state.shell.windows[idx].window.toplevel() {
         toplevel.send_close();
     }

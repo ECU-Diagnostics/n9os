@@ -18,6 +18,8 @@ pub enum Msg {
     Activate(String),
     Launch(String),
     Kill(String),
+    /// Композитор просит окно процесса закрыться: разморозить его приложение и не морозить.
+    ClosingPid(i32),
     Pressure,
     /// Экран включился/погас (свойство `ScreenOn` у org.n9.Power1).
     Screen(bool),
@@ -89,6 +91,14 @@ impl AppManager {
         }
         self.send(Msg::Kill(app_id));
         true
+    }
+
+    /// Композитор: окну процесса `pid` отправлен close. Разморозить его приложение и
+    /// не морозить, пока оно закрывается (иначе замороженное не прочтёт close).
+    fn closing_pid(&self, pid: i32) {
+        if pid > 0 {
+            self.send(Msg::ClosingPid(pid));
+        }
     }
 
     /// Оболочка: app_id переднего окна ("" — домашний экран).

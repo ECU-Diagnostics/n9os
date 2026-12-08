@@ -32,6 +32,8 @@ const PENDING_MS: u64 = 30_000;
 /// Не найден .desktop / не запустилось — не пробовать столько.
 const FAIL_PAUSE_MS: u64 = 600_000;
 const AUDIO_CACHE_MS: u64 = 5_000;
+/// Сколько не морозить приложение, которому отправлен close (диалог «Сохранить?», выход Qt).
+const CLOSING_MS: u64 = 20_000;
 
 struct Tracked {
     scopes: Vec<cgroup::Scope>,
@@ -41,6 +43,8 @@ struct Tracked {
     quiet_since: Option<u64>,
     weight: Option<u32>,
     last_state: String,
+    /// До какого момента не морозить: окну отправлен close.
+    closing_until: u64,
 }
 
 struct Daemon {
@@ -266,7 +270,7 @@ impl Daemon {
                         let age = scopes.iter().filter_map(|s| cgroup::age_ms(&s.dir)).min().unwrap_or(0);
                         self.taps.tap(&key, "cold", now.saturating_sub(age));
                     }
-                    self.apps.insert(key.clone(), Tracked { scopes, app, killing: None, quiet_since: None, weight: None, last_state: String::new() });
+                    self.apps.insert(key.clone(), Tracked { scopes, app, killing: None, quiet_since: None, weight: None, last_state: String::new(), closing_until: 0 });
                     // Наследство прошлого запуска демона (упал, не успел разморозить).
                     if frozen && self.first_scan {
                         self.freeze(&key, false);
@@ -335,6 +339,10 @@ impl Daemon {
                 continue;
             }
             if t.killing.is_some() || t.app.frozen {
+                continue;
+            }
+            if now < t.closing_until {
+                self.unquiet(k);
                 continue;
             }
             // Передний план неизвестен или не опознан среди приложений — не гадаем, фон (не тёплое) не трогаем.
@@ -549,6 +557,22 @@ impl Daemon {
                 }
             }
             Msg::Activate(a) => self.shown(&a, now),
+            Msg::ClosingPid(pid) => {
+                let key = self.apps.iter().find(|(_, t)| t.scopes.iter().any(|s| cgroup::has_pid(&s.dir, pid))).map(|(k, _)| k.clone());
+                match key {
+                    Some(k) => {
+                        eprintln!("n9-appd: {k} закрывается (pid {pid}) — разморожено, не морожу {} с", CLOSING_MS / 1000);
+                        self.freeze(&k, false);
+                        // в фазе Announce/Wait freeze(false) ничего не делает: снять «тишину» явно
+                        self.unquiet(&k);
+                        if let Some(t) = self.apps.get_mut(&k) {
+                            t.app.bg_since = now;
+                            t.closing_until = now + CLOSING_MS;
+                        }
+                    }
+                    None => eprintln!("n9-appd: закрывается pid {pid} — не из app.slice, не трогаю"),
+                }
+            }
             Msg::Launch(a) => {
                 if self.matching(&a).is_empty() {
                     if let Some(e) = desktop::find(&a) {

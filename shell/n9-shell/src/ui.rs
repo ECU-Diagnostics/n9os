@@ -247,7 +247,8 @@ pub enum Action {
     ShowDesktop(bool),
     MinimizeAll,
     ActivateTop(usize),
-    CloseTop(usize),
+    /// Закрыть окно по постоянному id (индекс мог сдвинуться до разбора действия).
+    CloseTop(u64),
     /// Кнопка «Закрыть» панели: закрыть активное окно приложения.
     CloseActive,
     /// true — экран задач открыт: снять миниатюры окон; false — закрыт: оборвать и забыть.
@@ -1128,7 +1129,7 @@ impl Shell {
         self.tops[i].hidden = true;
         self.ranim.fly(id, oy.min(0.0), vy, delay);
         self.rclosed_any = true;
-        self.actions.push(Action::CloseTop(i));
+        self.actions.push(Action::CloseTop(id));
         self.dirty |= D_RECENTS;
     }
 
